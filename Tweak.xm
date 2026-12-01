@@ -2,18 +2,23 @@
 #import <objc/runtime.h>
 
 // ============================================================
-// DuoShanTab 探针版 v0.4 —— 只 dump 信息，不改任何 UI
+// DuoShanTab v0.5 —— Tab 隐藏（只留聊天） + 深层手势探针
 //
-// 【v0.3 闪退根因】ctor 阶段（dylib constructor，早于 UIApplicationMain）
-//   对 12 个多闪核心类做 NSClassFromString + class_copyMethodList。
-//   这些类那时还未 realize（日志里方法表全空就是证据），提前 realize
-//   会触发 +initialize 早于环境就绪 → AppDelegate 初始化失败 →
-//   -[UIApplication _runWithMainScene:...] 抛 NSInternalInconsistencyException
-//   → SIGABRT。IPS 里没有任何探针帧、hook 也没安装（没写 %init）。
+// 【日志实证 v0.4】AWETabBar 下 5 个真实按钮（accessibilityLabel）：
+//   x=0   AWETabbarGeneralButton      label=消息 (内部 TextView=聊天) → 保留
+//   x=86  AWETabbarGeneralButton      label=朋友                        → 隐藏
+//   x=172 AWETabBarGeneralPlusButton  label=拍摄 (中间相机按钮)         → 隐藏
+//   x=258 AWETabbarGeneralButton      label=通讯录                      → 隐藏
+//   x=344 AWETabbarGeneralButton      label=我                          → 隐藏
+//   注意大小写：普通按钮 AWETabbar(小b) / 加号 AWETabBar(大B) 是两个类。
 //
-// 【v0.4 修法】ctor 里只挂一个延迟任务，零类操作、零 Foundation 重 API。
-//   等 App 启动完成后再扫描类表 + dump 视图层级，此时类已 realize。
-// 日志落点（老板铁律）：多闪自己的沙盒 Documents，不用 TMPDIR。
+// 【v0.3 闪退教训】ctor 里绝不做 NSClassFromString/class_copyMethodList，
+//   否则强制 realize 未就绪的类 → 启动崩。本版 ctor 只挂延迟任务，
+//   Tab 隐藏的 swizzle 也在 2s 延迟回调里安装（App 已启动、类已 realize）。
+//
+// 【下拉切相机】v0.4 深度 7 没抓到（聊天页被截断）。本版深度 14，
+//   且手势识别器不受深度限制 —— 全树扫描，找到后再精准拦截（本版不拦，只抓）。
+// 日志落点：多闪自己的沙盒 Documents。
 // ============================================================
 
 static NSString *DSTLogPath(void) {
@@ -47,7 +52,64 @@ static void DSTLog(NSString *fmt, ...) {
     }
 }
 
-// dump 某个类的方法表（只读本类，不含父类，避免触发方法决议）
+// ---------------- Tab 隐藏 ----------------
+static IMP gOrigTabBarLayout = NULL;
+static BOOL dyyyTabHiddenInstalled = NO;
+
+static void DSTApplyTabHide(UIView *tabBar) {
+    if (!tabBar) return;
+    Class generalBtn = NSClassFromString(@"AWETabbarGeneralButton");   // 小 b
+    Class plusBtn = NSClassFromString(@"AWETabBarGeneralPlusButton");  // 大 B
+    UIView *chatButton = nil;
+    for (UIView *v in tabBar.subviews) {
+        BOOL isTabButton = NO;
+        if (generalBtn && [v isKindOfClass:generalBtn]) isTabButton = YES;
+        if (plusBtn && [v isKindOfClass:plusBtn]) isTabButton = YES;
+        if (!isTabButton) continue;
+        NSString *label = v.accessibilityLabel ?: @"";
+        BOOL keep = [label isEqualToString:@"消息"] || [label isEqualToString:@"聊天"];
+        v.hidden = !keep;
+        v.userInteractionEnabled = keep;
+        if (keep) chatButton = v;
+    }
+    // 把保留的聊天按钮居中（原生 5 等分，隐藏 4 个后会留在最左）
+    if (chatButton) {
+        CGRect f = chatButton.frame;
+        CGFloat targetX = (tabBar.bounds.size.width - f.size.width) / 2.0;
+        if (fabs(f.origin.x - targetX) > 1.0) {
+            f.origin.x = targetX;
+            chatButton.frame = f;
+        }
+    }
+}
+
+// 替换后的 layoutSubviews：先跑原生布局，再隐藏 + 居中
+static void DSTTabBarLayoutHook(id self, SEL _cmd) {
+    if (gOrigTabBarLayout) {
+        ((void (*)(id, SEL))gOrigTabBarLayout)(self, _cmd);
+    }
+    DSTApplyTabHide((UIView *)self);
+}
+
+static void DSTInstallTabHide(void) {
+    if (dyyyTabHiddenInstalled) return;
+    Class cls = NSClassFromString(@"AWETabBar");
+    if (!cls) {
+        DSTLog(@"[tabhide] AWETabBar 类不存在，本轮跳过");
+        return;
+    }
+    Method m = class_getInstanceMethod(cls, @selector(layoutSubviews));
+    if (!m) {
+        DSTLog(@"[tabhide] AWETabBar 无 layoutSubviews，跳过");
+        return;
+    }
+    gOrigTabBarLayout = method_getImplementation(m);
+    method_setImplementation(m, (IMP)DSTTabBarLayoutHook);
+    dyyyTabHiddenInstalled = YES;
+    DSTLog(@"[tabhide] 已安装 AWETabBar.layoutSubviews hook，只留聊天");
+}
+
+// ---------------- 探针 dump ----------------
 static void DSTDumpClassMethods(Class cls) {
     if (!cls) return;
     unsigned int count = 0;
@@ -59,40 +121,41 @@ static void DSTDumpClassMethods(Class cls) {
             [names addObject:NSStringFromSelector(method_getName(list[i]))];
         }
         [names sortUsingSelector:@selector(compare:)];
-        if (names.count > 0) {
-            // 分块写，避免单行过长
-            for (int start = 0; start < (int)names.count; start += 12) {
-                int end = MIN(start + 12, (int)names.count);
-                NSArray *chunk = [names subarrayWithRange:NSMakeRange(start, end - start)];
-                DSTLog(@"  %@", [chunk componentsJoinedByString:@", "]);
-            }
-        } else {
-            DSTLog(@"  (空 —— 类可能仍未 realize)");
+        for (int start = 0; start < (int)names.count; start += 12) {
+            int end = MIN(start + 12, (int)names.count);
+            DSTLog(@"  %@", [[names subarrayWithRange:NSMakeRange(start, end - start)] componentsJoinedByString:@", "]);
         }
+        if (names.count == 0) DSTLog(@"  (空 —— 类可能仍未 realize)");
         free(list);
     }
 }
 
-// dump 一个 view 的子树（限制深度，避免日志爆炸）
+// dump view：子视图受 maxDepth 限制，但【手势识别器不受深度限制】，全树扫描
 static void DSTDumpView(UIView *view, int depth, int maxDepth) {
-    if (!view || depth > maxDepth) return;
-    NSString *indent = [@"" stringByPaddingToLength:depth * 2 withString:@" " startingAtIndex:0];
+    if (!view) return;
+    NSString *indent = [@"" stringByPaddingToLength:MIN(depth, 16) * 2 withString:@" " startingAtIndex:0];
     CGRect f = view.frame;
-    DSTLog(@"%@%@ frame=(%.0f,%.0f %.0fx%.0f) hidden=%d tag=%ld label=%@",
-           indent, NSStringFromClass([view class]), f.origin.x, f.origin.y,
-           f.size.width, f.size.height, view.hidden, (long)view.tag,
-           view.accessibilityLabel ?: @"(nil)");
-    // 下拉切相机的 pan gesture 在这里
+    if (depth <= maxDepth) {
+        DSTLog(@"%@%@ d=%d frame=(%.0f,%.0f %.0fx%.0f) hidden=%d tag=%ld label=%@",
+               indent, NSStringFromClass([view class]), depth, f.origin.x, f.origin.y,
+               f.size.width, f.size.height, view.hidden, (long)view.tag,
+               view.accessibilityLabel ?: @"(nil)");
+    }
+    // 手势：不管多深都打（下拉切相机的 pan 可能在深层自定义 view 上）
     for (UIGestureRecognizer *g in view.gestureRecognizers) {
         NSString *state = @"other";
         if ([g isKindOfClass:[UIPanGestureRecognizer class]]) state = @"pan";
         else if ([g isKindOfClass:[UIPinchGestureRecognizer class]]) state = @"pinch";
         else if ([g isKindOfClass:[UITapGestureRecognizer class]]) state = @"tap";
-        DSTLog(@"%@  [手势] %@ %@ enabled=%d", indent, state,
-               NSStringFromClass([g class]), g.enabled);
+        else if ([g isKindOfClass:[UILongPressGestureRecognizer class]]) state = @"long";
+        DSTLog(@"%@  ★手势 d=%d %@ %@ enabled=%d target=%@", indent, depth, state,
+               NSStringFromClass([g class]), g.enabled,
+               g.target ? NSStringFromClass([g.target class]) : @"(nil)");
     }
-    for (UIView *sub in view.subviews) {
-        DSTDumpView(sub, depth + 1, maxDepth);
+    if (depth < maxDepth) {
+        for (UIView *sub in view.subviews) {
+            DSTDumpView(sub, depth + 1, maxDepth);
+        }
     }
 }
 
@@ -100,23 +163,22 @@ static BOOL dyyyDumpedClasses = NO;
 
 static void DSTRunProbe(NSString *phase) {
     @autoreleasepool {
-        DSTLog(@"===== DuoShanTab 探针 v0.4 [%@] pid=%d =====", phase, getpid());
+        DSTLog(@"===== DuoShanTab v0.5 [%@] pid=%d =====", phase, getpid());
         if ([phase isEqualToString:@"首次"]) {
             DSTLog(@"bundle=%@ version=%@", [[NSBundle mainBundle] bundleIdentifier],
                    [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"]);
-            DSTLog(@"LOGPATH=%@", DSTLogPath());  // 供核对：必须是多闪容器 Documents 下
+            DSTLog(@"LOGPATH=%@", DSTLogPath());
         }
 
-        // 类表只在首次 dump，避免重复刷日志
+        // 安装 Tab 隐藏（App 已启动完成后）
+        DSTInstallTabHide();
+
         if (!dyyyDumpedClasses) {
             dyyyDumpedClasses = YES;
             NSArray *classNames = @[
-                @"AWETabBarController", @"AWEBasicModeTabBarViewController",
-                @"AWEDuoShanTabBarManager", @"AWETabBar", @"AWETabBarButton",
-                @"AWETabBarInnerView", @"AWEBizTabBarItemsConfig",
-                @"AWEBizTabBarItemConfigsMap", @"AWEBizTabBarItemConfigsRegister",
-                @"AWEBizTabBarItemConfigManager", @"AWEBizTabBarMessageItemConfig",
-                @"AWEIMMessageTabRootViewController"
+                @"AWETabBarController", @"AWETabBar", @"AWETabBarButton",
+                @"AWETabbarGeneralButton", @"AWETabBarGeneralPlusButton",
+                @"AWEDuoShanTabBarManager", @"AWEIMMessageTabRootViewController"
             ];
             for (NSString *name in classNames) {
                 Class cls = NSClassFromString(name);
@@ -125,22 +187,22 @@ static void DSTRunProbe(NSString *phase) {
             }
         }
 
-        // 视图层级（每阶段都 dump，覆盖主界面 → 聊天页的手势）
+        // 只 dump 主 window（AWEMaskWindow），跳过键盘/主题观察 window 减少噪音
         UIApplication *app = [UIApplication sharedApplication];
-        NSArray *windows = [app windows];
-        DSTLog(@"--- windows 共 %lu 个, keyWindow=%@ ---",
-               (unsigned long)windows.count, NSStringFromClass([[app keyWindow] class]));
-        for (UIView *w in windows) {
+        DSTLog(@"--- windows 共 %lu, keyWindow=%@ ---",
+               (unsigned long)[app.windows count], NSStringFromClass([[app keyWindow] class]));
+        for (UIView *w in app.windows) {
+            if ([w isKindOfClass:NSClassFromString(@"UITextEffectsWindow")]) continue;
+            if ([w isKindOfClass:NSClassFromString(@"AWESettingThemeObserveWindow")]) continue;
             DSTLog(@"--- window: %@ ---", NSStringFromClass([w class]));
-            DSTDumpView(w, 0, 7);
+            DSTDumpView(w, 0, 14);
         }
     }
 }
 
 %ctor {
     @autoreleasepool {
-        // 【关键】ctor 里零类操作、零扫描 —— 只挂延迟任务。
-        // 2s：App 启动完成，主界面可见；8s / 20s：老板手动切到聊天页后的手势。
+        // ctor 零类操作 —— 只挂延迟任务
         NSArray *delays = @[ @2.0, @8.0, @20.0 ];
         NSArray *phases = @[ @"首次", @"二次", @"三次" ];
         for (NSUInteger i = 0; i < delays.count; i++) {
