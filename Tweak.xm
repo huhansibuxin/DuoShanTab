@@ -2,19 +2,19 @@
 #import <objc/runtime.h>
 
 // ============================================================
-// DuoShanTab v0.13 —— 只留聊天 Tab + 聊天文字透明 + 闪电即时隐藏 + 下拉切相机精准拦截
+// DuoShanTab v0.14 —— 只留聊天 Tab + 聊天文字透明 + 闪电即时隐藏 + 下拉切相机精准拦截
 //
-// 【v0.12 命中日志 —— 推翻 v0.11 推断】
-//   winpulldisable 全程只命中 1 次(14:48:04), 三次探针里 AWEMaskWindow pan 一直 enabled=0
-//   ⇒ "能下滑"状态差异不在全局 pan。定时探针 14:48:23 结束, 老板进出聊天是 25/40s,
-//     那一刻没有 dump ⇒ 之前推断都缺"下拉瞬间"的直接证据。
+// 【v0.13 panfire 日志 —— 真凶钉死】
+//   40 条 [panfire] 里所有下拉手势 targets 都是 [AWEIMMessageTabMomentEntryComponent:?|UIView:?],
+//   cls=UIPanGestureRecognizer, host=UIView —— 它就是下拉进"抖音时刻/相机"的手势。
+//   老板实测: v0.13 藏了占位视图 → 下拉时整页下滑不预览相机, 但松手后整页变相机,
+//   且进不进聊天都能进 ⇒ 根因是这个 pan 本身, 不是占位视图/全局 pan。
+//   v0.9~v0.13 在 layout 级禁它, 页面重建绕过 ⇒ 必须事件驱动在 Began 瞬间掐断。
 //
-// 【v0.13 改法】
-//   ① pan 触发探针: hook UIGestureRecognizer.setState:, Began 时打印手势类/host/targets,
-//      排除滚动与转场 pan, 限流 40 条 —— 抓老板下拉那一刻真正响应的手势。
-//   ② AFDCloseFriendsPlaceHolderView(抖音时刻占位, y=-264) 高频补藏, 挂进各 layout hook,
-//      修"退出聊天回首页后突然能下滑进相机"。
-//   ③ 保留 v0.11/v0.12 全部拦截。
+// 【v0.14 改法】
+//   ① setState: Began 时, targets 含 AWEIMMessageTabMomentEntryComponent 的 pan 立即 enabled=NO
+//      → 手势转 Cancelled, 不触发 present 相机。不受日志限流影响, 每次都处理。
+//   ② 保留 v0.11~v0.13 全部拦截 + 占位高频补藏 + pan 探针。
 //
 // 【v0.3 闪退教训】ctor 里绝不做 NSClassFromString/class_copyMethodList 全类扫描。
 //   本版用 UIApplicationDidFinishLaunchingNotification 安装（App 启动完成、类已 realize）。
@@ -467,24 +467,42 @@ static NSString *DSTDescribeGestureTargets(UIGestureRecognizer *g) {
 //   - 总量限流 40 条, 只打印一次, 不影响手势行为
 static IMP gOrigGestureSetState = NULL;
 static int gPanFireLogCount = 0;
+static int gMomentKillCount = 0;
 static BOOL gPanProbeInstalled = NO;
 
 static void DSTGestureSetStateHook(id self, SEL _cmd, NSInteger state) {
     if (gOrigGestureSetState) {
         ((void (*)(id, SEL, NSInteger))gOrigGestureSetState)(self, _cmd, state);
     }
-    if (state != 1 || gPanFireLogCount >= 40) return;  // 1 = UIGestureRecognizerStateBegan
+    if (state != 1) return;  // 1 = UIGestureRecognizerStateBegan
     UIGestureRecognizer *g = (UIGestureRecognizer *)self;
     if (![g isKindOfClass:[UIPanGestureRecognizer class]]) return;
     NSString *cls = NSStringFromClass([g class]);
+    NSString *tgts = DSTDescribeGestureTargets(g);
+
+    // 【v0.14 核心】panfire 日志实证: 下拉进相机真凶 =
+    //   targets 含 AWEIMMessageTabMomentEntryComponent 的 UIPanGestureRecognizer(host=UIView)。
+    //   v0.9~v0.13 在 layout 级禁它, 但页面重建绕过了。这里在 Began 瞬间直接掐断,
+    //   让手势转 Cancelled → 不触发 present 相机。不受日志限流影响, 每次 Began 都处理。
+    if ([tgts rangeOfString:@"AWEIMMessageTabMomentEntryComponent"].location != NSNotFound) {
+        if (g.enabled) {
+            g.enabled = NO;
+            gMomentKillCount++;
+            if (gMomentKillCount <= 5 || gMomentKillCount % 20 == 0) {
+                DSTLog(@"[momentkill] 第 %d 次 Began 瞬间掐断下拉相机 pan (host=%@)",
+                       gMomentKillCount, g.view ? NSStringFromClass([g.view class]) : @"nil");
+            }
+        }
+    }
+
+    if (gPanFireLogCount >= 40) return;
     // 滚动/转场 pan 噪音, 跳过
     if ([cls hasPrefix:@"_UI"] || [cls rangeOfString:@"Transition"].location != NSNotFound) return;
     UIView *host = g.view;
     if (host && [host isKindOfClass:[UIScrollView class]]) return;
     gPanFireLogCount++;
     DSTLog(@"[panfire] #%d cls=%@ host=%@ targets=[%@]",
-           gPanFireLogCount, cls, host ? NSStringFromClass([host class]) : @"nil",
-           DSTDescribeGestureTargets(g));
+           gPanFireLogCount, cls, host ? NSStringFromClass([host class]) : @"nil", tgts);
 }
 
 static void DSTInstallPanProbe(void) {
@@ -537,7 +555,7 @@ static BOOL dyyyDumpedClasses = NO;
 
 static void DSTRunProbe(NSString *phase) {
     @autoreleasepool {
-        DSTLog(@"===== DuoShanTab v0.13 [%@] pid=%d =====", phase, getpid());
+        DSTLog(@"===== DuoShanTab v0.14 [%@] pid=%d =====", phase, getpid());
         if ([phase isEqualToString:@"首次"]) {
             DSTLog(@"bundle=%@ version=%@", [[NSBundle mainBundle] bundleIdentifier],
                    [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"]);
