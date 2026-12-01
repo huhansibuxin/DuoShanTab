@@ -83,6 +83,9 @@ static void DSTApplyTabHide(UIView *tabBar) {
     }
 }
 
+// 前向声明（安装时补跑隐藏用）
+static void DSTApplyTabHideAllInView(UIView *view);
+
 // 替换后的 layoutSubviews：先跑原生布局，再隐藏 + 居中
 static void DSTTabBarLayoutHook(id self, SEL _cmd) {
     if (gOrigTabBarLayout) {
@@ -107,6 +110,24 @@ static void DSTInstallTabHide(void) {
     method_setImplementation(m, (IMP)DSTTabBarLayoutHook);
     dyyyTabHiddenInstalled = YES;
     DSTLog(@"[tabhide] 已安装 AWETabBar.layoutSubviews hook，只留聊天");
+
+    // 【修】安装时 tabBar 早已布局完，layoutSubviews 不会再触发 ⇒ 开头不隐藏。
+    //   主动遍历 window 找到现存 AWETabBar，立即补跑一次隐藏。
+    UIApplication *app = [UIApplication sharedApplication];
+    for (UIView *w in app.windows) {
+        [DSTApplyTabHideAllInView:w];
+    }
+}
+
+// 递归找 AWETabBar 实例并应用隐藏（安装时补跑用）
+static void DSTApplyTabHideAllInView(UIView *view) {
+    if (!view) return;
+    if ([view isKindOfClass:NSClassFromString(@"AWETabBar")]) {
+        DSTApplyTabHide(view);
+    }
+    for (UIView *sub in view.subviews) {
+        DSTApplyTabHideAllInView(sub);
+    }
 }
 
 // ---------------- 探针 dump ----------------
@@ -181,7 +202,8 @@ static void DSTRunProbe(NSString *phase) {
             NSArray *classNames = @[
                 @"AWETabBarController", @"AWETabBar", @"AWETabBarButton",
                 @"AWETabbarGeneralButton", @"AWETabBarGeneralPlusButton",
-                @"AWEDuoShanTabBarManager", @"AWEIMMessageTabRootViewController"
+                @"AWEDuoShanTabBarManager", @"AWEIMMessageTabRootViewController",
+                @"AWERefreshHeader", @"AWEIMMessageTableView"
             ];
             for (NSString *name in classNames) {
                 Class cls = NSClassFromString(name);
