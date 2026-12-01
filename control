@@ -1,6 +1,6 @@
 Package: com.huami.duoshantab
 Name: DuoShanTab
-Version: 0.1
+Version: 0.4
 Architecture: iphoneos-arm
 Description: DuoShan (my.maya.iphone) chat-only tweak - probe build. Dumps TabBar view hierarchy and method lists to sandbox log.
 Maintainer: huami

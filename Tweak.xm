@@ -2,23 +2,27 @@
 #import <objc/runtime.h>
 
 // ============================================================
-// DuoShanTab 探针版 v0.1 —— 只 dump 信息，不改任何 UI
-// 目标：拿到多闪 TabBar 的真实类名 / 视图层级 / 方法表，
-//       为正式"只留聊天 Tab"的 hook 提供 100% 准确签名。
-// 日志落点（老板铁律）：写进多闪自己的沙盒 Documents，不用 TMPDIR。
-//   roothide root SSH 读：/rootfs/private/var/mobile/Containers/Data/Application/<UUID>/Documents/
+// DuoShanTab 探针版 v0.4 —— 只 dump 信息，不改任何 UI
+//
+// 【v0.3 闪退根因】ctor 阶段（dylib constructor，早于 UIApplicationMain）
+//   对 12 个多闪核心类做 NSClassFromString + class_copyMethodList。
+//   这些类那时还未 realize（日志里方法表全空就是证据），提前 realize
+//   会触发 +initialize 早于环境就绪 → AppDelegate 初始化失败 →
+//   -[UIApplication _runWithMainScene:...] 抛 NSInternalInconsistencyException
+//   → SIGABRT。IPS 里没有任何探针帧、hook 也没安装（没写 %init）。
+//
+// 【v0.4 修法】ctor 里只挂一个延迟任务，零类操作、零 Foundation 重 API。
+//   等 App 启动完成后再扫描类表 + dump 视图层级，此时类已 realize。
+// 日志落点（老板铁律）：多闪自己的沙盒 Documents，不用 TMPDIR。
 // ============================================================
 
 static NSString *DSTLogPath(void) {
     static NSString *path = nil;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        // 注入进程=多闪，NSSearchPathForDirectoriesInDomains 返回的就是多闪自己的容器 Documents。
-        // 绝不写公共目录 /var/mobile/Documents（老板铁律：写进目标 App 自己的沙盒）。
         NSArray *paths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
         NSString *doc = paths.firstObject;
         if (doc.length == 0) {
-            // 兜底也只落在容器内 Caches，不碰公共目录
             NSArray *caches = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES);
             doc = caches.firstObject;
         }
@@ -45,103 +49,105 @@ static void DSTLog(NSString *fmt, ...) {
 
 // dump 某个类的方法表（只读本类，不含父类，避免触发方法决议）
 static void DSTDumpClassMethods(Class cls) {
-    if (!cls) {
-        return;
-    }
-    DSTLog(@"--- 方法表 %@ ---", NSStringFromClass(cls));
+    if (!cls) return;
     unsigned int count = 0;
     Method *list = class_copyMethodList(cls, &count);
+    DSTLog(@"--- 方法表 %@ (共 %u 个) ---", NSStringFromClass(cls), count);
     if (list) {
         NSMutableArray *names = [NSMutableArray array];
         for (unsigned int i = 0; i < count; i++) {
             [names addObject:NSStringFromSelector(method_getName(list[i]))];
         }
         [names sortUsingSelector:@selector(compare:)];
-        DSTLog(@"%@", [names componentsJoinedByString:@", "]);
+        if (names.count > 0) {
+            // 分块写，避免单行过长
+            for (int start = 0; start < (int)names.count; start += 12) {
+                int end = MIN(start + 12, (int)names.count);
+                NSArray *chunk = [names subarrayWithRange:NSMakeRange(start, end - start)];
+                DSTLog(@"  %@", [chunk componentsJoinedByString:@", "]);
+            }
+        } else {
+            DSTLog(@"  (空 —— 类可能仍未 realize)");
+        }
         free(list);
     }
 }
 
 // dump 一个 view 的子树（限制深度，避免日志爆炸）
 static void DSTDumpView(UIView *view, int depth, int maxDepth) {
-    if (!view || depth > maxDepth) {
-        return;
-    }
+    if (!view || depth > maxDepth) return;
     NSString *indent = [@"" stringByPaddingToLength:depth * 2 withString:@" " startingAtIndex:0];
     CGRect f = view.frame;
     DSTLog(@"%@%@ frame=(%.0f,%.0f %.0fx%.0f) hidden=%d tag=%ld label=%@",
            indent, NSStringFromClass([view class]), f.origin.x, f.origin.y,
            f.size.width, f.size.height, view.hidden, (long)view.tag,
            view.accessibilityLabel ?: @"(nil)");
-    // dump 该 view 上的手势识别器（下拉切相机的 pan gesture 在这里）
+    // 下拉切相机的 pan gesture 在这里
     for (UIGestureRecognizer *g in view.gestureRecognizers) {
-        DSTLog(@"%@  [手势] %@ target=%@", indent, NSStringFromClass([g class]),
-               [g isKindOfClass:[UIPanGestureRecognizer class]] ? @"pan" : @"other");
+        NSString *state = @"other";
+        if ([g isKindOfClass:[UIPanGestureRecognizer class]]) state = @"pan";
+        else if ([g isKindOfClass:[UIPinchGestureRecognizer class]]) state = @"pinch";
+        else if ([g isKindOfClass:[UITapGestureRecognizer class]]) state = @"tap";
+        DSTLog(@"%@  [手势] %@ %@ enabled=%d", indent, state,
+               NSStringFromClass([g class]), g.enabled);
     }
     for (UIView *sub in view.subviews) {
         DSTDumpView(sub, depth + 1, maxDepth);
     }
 }
 
-%ctor {
+static BOOL dyyyDumpedClasses = NO;
+
+static void DSTRunProbe(NSString *phase) {
     @autoreleasepool {
-        DSTLog(@"===== DuoShanTab 探针启动 ctor pid=%d =====", getpid());
-        DSTLog(@"bundle=%@", [[NSBundle mainBundle] bundleIdentifier]);
-        DSTLog(@"version=%@", [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"]);
-        DSTLog(@"LOGPATH=%@", DSTLogPath());  // 供老板核对：必须是多闪容器 Documents 下
-        // 关键类是否存在 + 方法表
-        NSArray *classNames = @[
-            @"AWETabBarController", @"AWEBasicModeTabBarViewController",
-            @"AWEDuoShanTabBarManager", @"AWETabBar", @"AWETabBarButton",
-            @"AWETabBarInnerView", @"AWEBizTabBarItemsConfig",
-            @"AWEBizTabBarItemConfigsMap", @"AWEBizTabBarItemConfigsRegister",
-            @"AWEBizTabBarItemConfigManager", @"AWEBizTabBarMessageItemConfig",
-            @"AWEIMMessageTabRootViewController"
-        ];
-        for (NSString *name in classNames) {
-            Class cls = NSClassFromString(name);
-            DSTLog(@"类 %@ : %@", name, cls ? @"存在" : @"不存在");
-            if (cls) {
-                DSTDumpClassMethods(cls);
+        DSTLog(@"===== DuoShanTab 探针 v0.4 [%@] pid=%d =====", phase, getpid());
+        if ([phase isEqualToString:@"首次"]) {
+            DSTLog(@"bundle=%@ version=%@", [[NSBundle mainBundle] bundleIdentifier],
+                   [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"]);
+            DSTLog(@"LOGPATH=%@", DSTLogPath());  // 供核对：必须是多闪容器 Documents 下
+        }
+
+        // 类表只在首次 dump，避免重复刷日志
+        if (!dyyyDumpedClasses) {
+            dyyyDumpedClasses = YES;
+            NSArray *classNames = @[
+                @"AWETabBarController", @"AWEBasicModeTabBarViewController",
+                @"AWEDuoShanTabBarManager", @"AWETabBar", @"AWETabBarButton",
+                @"AWETabBarInnerView", @"AWEBizTabBarItemsConfig",
+                @"AWEBizTabBarItemConfigsMap", @"AWEBizTabBarItemConfigsRegister",
+                @"AWEBizTabBarItemConfigManager", @"AWEBizTabBarMessageItemConfig",
+                @"AWEIMMessageTabRootViewController"
+            ];
+            for (NSString *name in classNames) {
+                Class cls = NSClassFromString(name);
+                DSTLog(@"类 %@ : %@", name, cls ? @"存在" : @"不存在");
+                if (cls) DSTDumpClassMethods(cls);
             }
         }
-    }
-}
 
-// 主界面出现后 dump 真实视图层级（TabBar 按钮都在这里）
-%hook AWETabBarController
-
-- (void)viewDidAppear:(BOOL)animated {
-    %orig(animated);
-    DSTLog(@"===== AWETabBarController viewDidAppear =====");
-    UIViewController *vc = (UIViewController *)self;
-    DSTLog(@"self=%@ view=%@", NSStringFromClass(object_getClass(self)), NSStringFromClass([vc.view class]));
-    DSTDumpClassMethods(object_getClass(self));
-    DSTLog(@"--- self.view 子树 ---");
-    DSTDumpView(vc.view, 0, 4);
-    BOOL hasTabBar = ((BOOL (*)(id, SEL, SEL))objc_msgSend)(self, @selector(respondsToSelector:), NSSelectorFromString(@"tabBar"));
-    if (hasTabBar) {
-        id tabBar = ((id (*)(id, SEL))objc_msgSend)(self, NSSelectorFromString(@"tabBar"));
-        DSTLog(@"--- tabBar 对象: %@ 类=%@ ---", tabBar, tabBar ? NSStringFromClass([tabBar class]) : @"(nil)");
-        if ([tabBar isKindOfClass:[UIView class]]) {
-            DSTDumpView((UIView *)tabBar, 0, 4);
+        // 视图层级（每阶段都 dump，覆盖主界面 → 聊天页的手势）
+        UIApplication *app = [UIApplication sharedApplication];
+        NSArray *windows = [app windows];
+        DSTLog(@"--- windows 共 %lu 个, keyWindow=%@ ---",
+               (unsigned long)windows.count, NSStringFromClass([[app keyWindow] class]));
+        for (UIView *w in windows) {
+            DSTLog(@"--- window: %@ ---", NSStringFromClass([w class]));
+            DSTDumpView(w, 0, 7);
         }
     }
 }
 
-%end
-
-// 聊天列表页：dump 视图层级 + 手势识别器（定位"下拉切相机"的 pan gesture）
-%hook AWEIMMessageTabRootViewController
-
-- (void)viewDidAppear:(BOOL)animated {
-    %orig(animated);
-    DSTLog(@"===== AWEIMMessageTabRootViewController viewDidAppear（下拉切相机探针）=====");
-    UIViewController *vc = (UIViewController *)self;
-    DSTLog(@"self=%@", NSStringFromClass(object_getClass(self)));
-    DSTDumpClassMethods(object_getClass(self));
-    DSTLog(@"--- 聊天页 self.view 子树（含手势）---");
-    DSTDumpView(vc.view, 0, 4);
+%ctor {
+    @autoreleasepool {
+        // 【关键】ctor 里零类操作、零扫描 —— 只挂延迟任务。
+        // 2s：App 启动完成，主界面可见；8s / 20s：老板手动切到聊天页后的手势。
+        NSArray *delays = @[ @2.0, @8.0, @20.0 ];
+        NSArray *phases = @[ @"首次", @"二次", @"三次" ];
+        for (NSUInteger i = 0; i < delays.count; i++) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)([delays[i] doubleValue] * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                DSTRunProbe(phases[i]);
+            });
+        }
+    }
 }
-
-%end
