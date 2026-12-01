@@ -1,8 +1,8 @@
 Package: com.huami.duoshantab
 Name: DuoShanTab
-Version: 0.16
+Version: 0.17
 Architecture: iphoneos-arm
-Description: DuoShan (my.maya.iphone) chat-only tweak - only chat tab, hidden lightning icon, no pull-to-camera. Stable build (with probe log).
+Description: DuoShan (my.maya.iphone) chat-only tweak - only chat tab, hidden lightning icon, no pull-to-camera. Stable build (no log).
 Maintainer: huami
 Author: huami
 Section: Tweaks

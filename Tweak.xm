@@ -2,7 +2,7 @@
 #import <objc/runtime.h>
 
 // 设为 0 即编译成完全不写日志的干净版（DSTLog 变成空操作，零文件 IO）。
-#define DST_LOG_ENABLED 1
+#define DST_LOG_ENABLED 0
 
 // ============================================================
 // DuoShanTab —— 多闪 (my.maya.iphone) 精简稳定版
