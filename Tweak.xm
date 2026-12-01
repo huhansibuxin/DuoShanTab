@@ -2,20 +2,19 @@
 #import <objc/runtime.h>
 
 // ============================================================
-// DuoShanTab v0.11 —— 只留聊天 Tab + 聊天文字透明 + 闪电即时隐藏 + 下拉切相机精准拦截
+// DuoShanTab v0.12 —— 只留聊天 Tab + 聊天文字透明 + 闪电即时隐藏 + 下拉切相机精准拦截
 //
-// 【v0.10 失败实证 —— 两份日志钉死根因】
-//   ① 左滑返回失效: [chatpulldisable] 把 _UINavigationInteractiveTransition 的
-//      导航转场 pan 也禁了(14:30:15 日志), 聊天页退不回主界面。
-//   ② 下拉仍进相机: 首页容器 pan / 聊天页父 view pan 全部 enabled=0,
-//      但 AWEMaskWindow 上的全局 UIPanGestureRecognizer 全程 enabled=1
-//      (14:30:15/21/33 三次 dump 都有), 它才是真正的下拉入口。
+// 【v0.11 命中日志 —— "时好时坏"根因】
+//   winpulldisable 只在 14:40:24 启动命中 1 次; 14:40:51/56、14:41:39/41/42
+//   五次进出聊天页, chatpulldisable 每次命中, 但 winpulldisable 再没命中。
+//   ⇒ 全局 pan 随页面重建复活成 enabled=1, 而禁用只挂在启动 + 2/8/20s 探针上,
+//     14:40:43 之后没有补跑 ⇒ 复活后下拉就进相机; 未复活时下拉不进。
 //
-// 【v0.11 改法】
-//   ① 聊天页只禁直接父 view 的业务 pan, 按 target 精确跳过 *Transition* (保左滑返回)。
-//   ② 新增 DSTDisableWindowGlobalPullPan(): 禁 AWEMaskWindow 全局 pan。
-//   ③ AFDCloseFriendsPlaceHolderView("抖音时刻"占位) 递归强制隐藏, 视觉兜底。
-//   ④ 闪电继续走 AWENavigationBar.layoutSubviews 即时隐藏。
+// 【v0.12 改法】
+//   ① DSTDisableWindowGlobalPullPan() 挂进 TabBar/Nav/首页列表 layout 与聊天页 didMoveToWindow,
+//      高频事件驱动补禁（不是轮询），pan 一复活立刻再禁。
+//   ② 每次补禁打印累计次数, 便于确认是否真的复活过。
+//   ③ 保留 v0.11: 跳过 *Transition* 保左滑返回 / 占位视图强制隐藏 / 闪电即时隐藏。
 //
 // 【v0.3 闪退教训】ctor 里绝不做 NSClassFromString/class_copyMethodList 全类扫描。
 //   本版用 UIApplicationDidFinishLaunchingNotification 安装（App 启动完成、类已 realize）。
@@ -52,6 +51,9 @@ static void DSTLog(NSString *fmt, ...) {
         [fh closeFile];
     }
 }
+
+// 【v0.12】前向声明：全局下拉 pan 会随页面重建复活，必须挂进各高频 hook 补禁
+static void DSTDisableWindowGlobalPullPan(void);
 
 // ---------------- Tab 隐藏 + 聊天文字透明 ----------------
 static IMP gOrigTabBarLayout = NULL;
@@ -105,6 +107,7 @@ static void DSTTabBarLayoutHook(id self, SEL _cmd) {
         ((void (*)(id, SEL))gOrigTabBarLayout)(self, _cmd);
     }
     DSTApplyTabHide((UIView *)self);
+    DSTDisableWindowGlobalPullPan();  // v0.12: 页面重建后全局 pan 复活时立即补禁
 }
 
 // ---------------- 顶部闪电图标隐藏（布局级，和聊天同类） ----------------
@@ -136,6 +139,7 @@ static void DSTNavLayoutHook(id self, SEL _cmd) {
         ((void (*)(id, SEL))gOrigNavLayout)(self, _cmd);
     }
     DSTHideNavIconsInView((UIView *)self, 0);
+    DSTDisableWindowGlobalPullPan();  // v0.12: 进出聊天页导航栏重建时补禁全局 pan
 }
 
 static void DSTApplyNavHideInView(UIView *view) {
@@ -174,6 +178,7 @@ static void DSTIMCvLayoutHook(id self, SEL _cmd) {
         ((void (*)(id, SEL))gOrigIMCvLayout)(self, _cmd);
     }
     DSTDisablePullPanOnContainer((UIView *)self);
+    DSTDisableWindowGlobalPullPan();  // v0.12: 首页列表重建时补禁全局 pan
 }
 
 // 前向声明（target/action dump 在探针段定义）
@@ -209,6 +214,7 @@ static void DSTIMTableViewDidMoveHook(id self, SEL _cmd) {
         ((void (*)(id, SEL))gOrigIMTableViewDidMove)(self, _cmd);
     }
     DSTDisableChatPagePullPan((UIView *)self);
+    DSTDisableWindowGlobalPullPan();  // v0.12: 进出聊天页时补禁全局 pan（日志证明此时会复活）
 }
 
 // ---------------- AWERefreshHeader 三重拦截（保留 v0.8，覆盖聊天详情页下拉） ----------------
@@ -274,20 +280,21 @@ static void DSTInstallRefreshBlock(void) {
 // 前向声明
 static void DSTApplyTabHideAllInView(UIView *view);
 
-// 【v0.11 关键】真正的「下拉进抖音时刻/相机」入口：
-// 日志 14:30:15 / 14:30:21 / 14:30:33 三次 dump 里，AWEMaskWindow 上的
-// UIPanGestureRecognizer 全程 enabled=1，targets=[AWEMaskWindow:?|AWEMaskWindow:?]。
-// 其余业务 pan（首页容器 / 聊天页父 view）全部禁成 0 后下拉依然进相机 ⇒ 它就是漏网入口。
+// 【v0.11 关键】真正的「下拉进抖音时刻/相机」入口：AWEMaskWindow 上的全局 UIPanGestureRecognizer。
+// 【v0.12 关键】日志实证它只禁一次不够：14:40:51/56、14:41:39/41/42 进出聊天页 5 次，
+//   chatpulldisable 每次命中但 winpulldisable 再也没命中 —— 页面重建把全局 pan 复活成 enabled=1。
+//   故本函数挂进各高频 hook(TabBar/Nav/首页列表/聊天页 didMoveToWindow) 反复补禁。
+static int gWinPullPanDisabledCount = 0;
 static void DSTDisableWindowGlobalPullPan(void) {
     UIApplication *app = [UIApplication sharedApplication];
     for (UIView *w in app.windows) {
         if (![NSStringFromClass([w class]) isEqualToString:@"AWEMaskWindow"]) continue;
         for (UIGestureRecognizer *g in w.gestureRecognizers) {
-            if ([g class] == [UIPanGestureRecognizer class] && g.enabled) {
-                DSTLog(@"[winpulldisable] 禁用 AWEMaskWindow 全局下拉 pan targets=[%@]",
-                       DSTDescribeGestureTargets(g));
-                g.enabled = NO;
-            }
+            if ([g class] != [UIPanGestureRecognizer class] || !g.enabled) continue;
+            gWinPullPanDisabledCount++;
+            DSTLog(@"[winpulldisable] 第 %d 次禁用全局下拉 pan (window=%@, targets=[%@])",
+                   gWinPullPanDisabledCount, NSStringFromClass([w class]), DSTDescribeGestureTargets(g));
+            g.enabled = NO;
         }
     }
 }
@@ -455,7 +462,7 @@ static BOOL dyyyDumpedClasses = NO;
 
 static void DSTRunProbe(NSString *phase) {
     @autoreleasepool {
-        DSTLog(@"===== DuoShanTab v0.11 [%@] pid=%d =====", phase, getpid());
+        DSTLog(@"===== DuoShanTab v0.12 [%@] pid=%d =====", phase, getpid());
         if ([phase isEqualToString:@"首次"]) {
             DSTLog(@"bundle=%@ version=%@", [[NSBundle mainBundle] bundleIdentifier],
                    [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"]);
