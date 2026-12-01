@@ -334,7 +334,7 @@ static NSString *DSTDescribeGestureTargets(UIGestureRecognizer *g) {
             @try { target = [t valueForKey:@"_target"]; } @catch (NSException *e) {}
             @try {
                 id a = [t valueForKey:@"_action"];
-                if (a) action = [a isKindOfClass:[NSString class]] ? a : NSStringFromSelector((SEL)a);
+                if (a) action = [a isKindOfClass:[NSString class]] ? a : [a description];
             } @catch (NSException *e) {}
             [out addObject:[NSString stringWithFormat:@"%@:%@",
                 target ? NSStringFromClass([target class]) : @"?", action ?: @"?"]];
