@@ -174,6 +174,38 @@ static void DSTIMCvLayoutHook(id self, SEL _cmd) {
     DSTDisablePullPanOnContainer((UIView *)self);
 }
 
+// 前向声明（target/action dump 在探针段定义）
+static NSString *DSTDescribeGestureTargets(UIGestureRecognizer *g);
+
+// 【v0.10 关键】老板澄清：下拉出相机是在【聊天会话页】里，不是首页。
+// v0.4 日志实证聊天页层级：AWEIMMessageTableView 的父 UIView(带 tap+pan) 才是宿主。
+// 定时探针(2/8/20s)全在首页, 抓不到聊天页那一刻 —— 所以 v0.8 拦 AWERefreshHeader 打空。
+static IMP gOrigIMTableViewDidMove = NULL;
+
+static void DSTDisableChatPagePullPan(UIView *tableView) {
+    // 聊天页消息列表的父 view（d=12, 带 tap+自定义 pan）
+    for (UIView *host = tableView.superview; host; host = host.superview) {
+        for (UIGestureRecognizer *g in host.gestureRecognizers) {
+            // 只禁精确类 UIPanGestureRecognizer（自定义下拉手势），
+            // 不碰系统转场 pan(_UIParallax*) / 滚动 pan(UIScrollViewPan*) 子类。
+            if ([g class] == [UIPanGestureRecognizer class] && g.enabled) {
+                DSTLog(@"[chatpulldisable] 聊天页禁用下拉 pan: host=%@ targets=[%@]",
+                       NSStringFromClass([host class]), DSTDescribeGestureTargets(g));
+                g.enabled = NO;
+            }
+        }
+        // 只往上再查两层（父/祖父），避免误伤 window 级系统手势
+        if (host == tableView.superview.superview) break;
+    }
+}
+
+static void DSTIMTableViewDidMoveHook(id self, SEL _cmd) {
+    if (gOrigIMTableViewDidMove) {
+        ((void (*)(id, SEL))gOrigIMTableViewDidMove)(self, _cmd);
+    }
+    DSTDisableChatPagePullPan((UIView *)self);
+}
+
 // ---------------- AWERefreshHeader 三重拦截（保留 v0.8，覆盖聊天详情页下拉） ----------------
 // 首页消息 tab 用 d=10 容器 pan（上面已拦）；聊天详情页下拉用 AWERefreshHeader。
 // 两套一起拦，避免遗漏任何入口。
@@ -268,14 +300,26 @@ static void DSTInstallTabHide(void) {
                 DSTLog(@"[navhide] 已安装 AWENavigationBar.layoutSubviews hook（闪电即时隐藏）");
             }
         }
-        // 下拉切相机拦截：hook 会话列表 layoutSubviews
+        // 下拉切相机拦截 #1（首页会话列表，次要）
         Class imCvCls = NSClassFromString(@"AWEIMTabSkeletonCollectionView");
         if (imCvCls) {
             Method im = class_getInstanceMethod(imCvCls, @selector(layoutSubviews));
             if (im) {
                 gOrigIMCvLayout = method_getImplementation(im);
                 method_setImplementation(im, (IMP)DSTIMCvLayoutHook);
-                DSTLog(@"[pulldisable] 已安装 AWEIMTabSkeletonCollectionView.layoutSubviews hook");
+                DSTLog(@"[pulldisable] 已装首页会话列表 layoutSubviews hook");
+            }
+        }
+        // 下拉切相机拦截 #2（聊天会话页 —— 老板实测的真正触发页）
+        Class tvCls = NSClassFromString(@"AWEIMMessageTableView");
+        if (tvCls) {
+            Method tm = class_getInstanceMethod(tvCls, @selector(didMoveToWindow));
+            if (tm) {
+                gOrigIMTableViewDidMove = method_getImplementation(tm);
+                method_setImplementation(tm, (IMP)DSTIMTableViewDidMoveHook);
+                DSTLog(@"[chatpulldisable] 已装 AWEIMMessageTableView.didMoveToWindow hook（聊天页下拉拦截）");
+            } else {
+                DSTLog(@"[chatpulldisable] AWEIMMessageTableView 无 didMoveToWindow，跳过");
             }
         }
         dyyyTabHiddenInstalled = YES;
