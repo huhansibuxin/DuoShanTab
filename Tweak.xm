@@ -13,10 +13,14 @@ static NSString *DSTLogPath(void) {
     static NSString *path = nil;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
+        // 注入进程=多闪，NSSearchPathForDirectoriesInDomains 返回的就是多闪自己的容器 Documents。
+        // 绝不写公共目录 /var/mobile/Documents（老板铁律：写进目标 App 自己的沙盒）。
         NSArray *paths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
         NSString *doc = paths.firstObject;
         if (doc.length == 0) {
-            doc = @"/var/mobile/Documents";
+            // 兜底也只落在容器内 Caches，不碰公共目录
+            NSArray *caches = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES);
+            doc = caches.firstObject;
         }
         path = [doc stringByAppendingPathComponent:@"duoshan_tab_probe.log"];
         [@"" writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
@@ -69,6 +73,11 @@ static void DSTDumpView(UIView *view, int depth, int maxDepth) {
            indent, NSStringFromClass([view class]), f.origin.x, f.origin.y,
            f.size.width, f.size.height, view.hidden, (long)view.tag,
            view.accessibilityLabel ?: @"(nil)");
+    // dump 该 view 上的手势识别器（下拉切相机的 pan gesture 在这里）
+    for (UIGestureRecognizer *g in view.gestureRecognizers) {
+        DSTLog(@"%@  [手势] %@ target=%@", indent, NSStringFromClass([g class]),
+               [g isKindOfClass:[UIPanGestureRecognizer class]] ? @"pan" : @"other");
+    }
     for (UIView *sub in view.subviews) {
         DSTDumpView(sub, depth + 1, maxDepth);
     }
@@ -79,6 +88,7 @@ static void DSTDumpView(UIView *view, int depth, int maxDepth) {
         DSTLog(@"===== DuoShanTab 探针启动 ctor pid=%d =====", getpid());
         DSTLog(@"bundle=%@", [[NSBundle mainBundle] bundleIdentifier]);
         DSTLog(@"version=%@", [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"]);
+        DSTLog(@"LOGPATH=%@", DSTLogPath());  // 供老板核对：必须是多闪容器 Documents 下
         // 关键类是否存在 + 方法表
         NSArray *classNames = @[
             @"AWETabBarController", @"AWEBasicModeTabBarViewController",
@@ -115,6 +125,20 @@ static void DSTDumpView(UIView *view, int depth, int maxDepth) {
             DSTDumpView((UIView *)tabBar, 0, 4);
         }
     }
+}
+
+%end
+
+// 聊天列表页：dump 视图层级 + 手势识别器（定位"下拉切相机"的 pan gesture）
+%hook AWEIMMessageTabRootViewController
+
+- (void)viewDidAppear:(BOOL)animated {
+    %orig(animated);
+    DSTLog(@"===== AWEIMMessageTabRootViewController viewDidAppear（下拉切相机探针）=====");
+    DSTLog(@"self=%@", NSStringFromClass([self class]));
+    DSTDumpClassMethods([self class]);
+    DSTLog(@"--- 聊天页 self.view 子树（含手势）---");
+    DSTDumpView(self.view, 0, 4);
 }
 
 %end
