@@ -140,6 +140,7 @@ static void DSTApplyNavHideInView(UIView *view) {
 
 // 前向声明
 static void DSTApplyTabHideAllInView(UIView *view);
+static void DSTInstallRefreshBlock(void);
 
 // 替换后的 layoutSubviews：先跑原生布局，再隐藏 + 居中 + 文字透明 + 顶部图标
 static void DSTTabBarLayoutHook(id self, SEL _cmd) {
@@ -173,6 +174,8 @@ static void DSTInstallTabHide(void) {
         dyyyTabHiddenInstalled = YES;
         DSTLog(@"[tabhide] 已安装 AWETabBar.layoutSubviews hook（启动完成通知，早于首次布局）");
     }
+    // 下拉拦截一起装
+    DSTInstallRefreshBlock();
     // 每次都补跑：tabBar 可能已布局完、导航栏/闪电可能晚出现
     DSTApplyAllHidesToWindows();
 }
@@ -187,6 +190,74 @@ static void DSTApplyTabHideAllInView(UIView *view) {
     DSTApplyNavHideInView(view);
     for (UIView *sub in view.subviews) {
         DSTApplyTabHideAllInView(sub);
+    }
+}
+
+// ---------------- 下拉切相机拦截 ----------------
+// 日志实证 AWERefreshHeader(14方法) 关键：
+//   setState: / setPullingPercent: / scrollViewPanStateDidChange: / scrollViewContentOffsetDidChange:
+// "松手进入抖音时刻" = 松手时 scrollViewPanStateDidChange: → setState:Refreshing。
+// 老板指示直接拦住：三重拦截彻底掐断，下拉不触发相机。
+static IMP gOrigSetPullingPercent = NULL;
+static IMP gOrigSetState = NULL;
+static IMP gOrigPanStateDidChange = NULL;
+static BOOL refreshBlockInstalled = NO;
+
+// 强制 pullingPercent=0：下拉头永远不拉伸、不显示"松手进入抖音时刻"文案
+static void DSTSetPullingPercentHook(id self, SEL _cmd, double percent) {
+    if (gOrigSetPullingPercent) {
+        ((void (*)(id, SEL, double))gOrigSetPullingPercent)(self, _cmd, 0.0);
+    }
+}
+
+// 屏蔽 setState: —— 状态机永远不进 Refreshing（保险，双层）
+static void DSTSetStateHook(id self, SEL _cmd, NSInteger state) {
+    // 只允许 Idle(1)/Pulling(2) 透传，Refreshing(3)/WillRefresh(4)/NoMoreData(5) 一律拦
+    NSInteger safe = (state <= 2) ? state : 1;
+    if (gOrigSetState) {
+        ((void (*)(id, SEL, NSInteger))gOrigSetState)(self, _cmd, safe);
+    }
+}
+
+// 屏蔽松手回调 —— pan 状态变化时不做刷新判断
+static void DSTPanStateDidChangeHook(id self, SEL _cmd, id sender) {
+    // 直接吞掉，不调 orig
+}
+
+static void DSTInstallRefreshBlock(void) {
+    if (refreshBlockInstalled) return;
+    Class cls = NSClassFromString(@"AWERefreshHeader");
+    if (!cls) {
+        DSTLog(@"[refreshblk] AWERefreshHeader 不存在，跳过");
+        return;
+    }
+    SEL selPercent = NSSelectorFromString(@"setPullingPercent:");
+    SEL selState = NSSelectorFromString(@"setState:");
+    SEL selPan = NSSelectorFromString(@"scrollViewPanStateDidChange:");
+    Method mp = class_getInstanceMethod(cls, selPercent);
+    Method ms = class_getInstanceMethod(cls, selState);
+    Method mn = class_getInstanceMethod(cls, selPan);
+    int hooked = 0;
+    if (mp) {
+        gOrigSetPullingPercent = method_getImplementation(mp);
+        method_setImplementation(mp, (IMP)DSTSetPullingPercentHook);
+        hooked++;
+    }
+    if (ms) {
+        gOrigSetState = method_getImplementation(ms);
+        method_setImplementation(ms, (IMP)DSTSetStateHook);
+        hooked++;
+    }
+    if (mn) {
+        gOrigPanStateDidChange = method_getImplementation(mn);
+        method_setImplementation(mn, (IMP)DSTPanStateDidChangeHook);
+        hooked++;
+    }
+    if (hooked > 0) {
+        refreshBlockInstalled = YES;
+        DSTLog(@"[refreshblk] 已装下拉拦截 %d/3 个方法（pullingPercent=0 + 屏蔽刷新态 + 屏蔽松手回调）", hooked);
+    } else {
+        DSTLog(@"[refreshblk] AWERefreshHeader 三个方法都没找到，跳过");
     }
 }
 
