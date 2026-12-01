@@ -148,9 +148,12 @@ static void DSTDumpView(UIView *view, int depth, int maxDepth) {
         else if ([g isKindOfClass:[UIPinchGestureRecognizer class]]) state = @"pinch";
         else if ([g isKindOfClass:[UITapGestureRecognizer class]]) state = @"tap";
         else if ([g isKindOfClass:[UILongPressGestureRecognizer class]]) state = @"long";
+        // target 是私有属性，用 KVC 读（读不到就 nil，不影响）
+        id gTarget = nil;
+        @try { gTarget = [g valueForKey:@"target"]; } @catch (NSException *e) { gTarget = nil; }
         DSTLog(@"%@  ★手势 d=%d %@ %@ enabled=%d target=%@", indent, depth, state,
                NSStringFromClass([g class]), g.enabled,
-               g.target ? NSStringFromClass([g.target class]) : @"(nil)");
+               gTarget ? NSStringFromClass([gTarget class]) : @"(nil)");
     }
     if (depth < maxDepth) {
         for (UIView *sub in view.subviews) {
