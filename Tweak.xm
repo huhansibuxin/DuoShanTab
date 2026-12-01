@@ -2,22 +2,24 @@
 #import <objc/runtime.h>
 
 // ============================================================
-// DuoShanTab v0.5 —— Tab 隐藏（只留聊天） + 深层手势探针
+// DuoShanTab v0.7 —— 只留聊天 Tab + 聊天文字透明 + 顶部闪电图标隐藏 + 探针
 //
-// 【日志实证 v0.4】AWETabBar 下 5 个真实按钮（accessibilityLabel）：
-//   x=0   AWETabbarGeneralButton      label=消息 (内部 TextView=聊天) → 保留
-//   x=86  AWETabbarGeneralButton      label=朋友                        → 隐藏
-//   x=172 AWETabBarGeneralPlusButton  label=拍摄 (中间相机按钮)         → 隐藏
-//   x=258 AWETabbarGeneralButton      label=通讯录                      → 隐藏
-//   x=344 AWETabbarGeneralButton      label=我                          → 隐藏
-//   注意大小写：普通按钮 AWETabbar(小b) / 加号 AWETabBar(大B) 是两个类。
+// 【日志实证 v0.6】AWETabBar(0,849 430x83) 下 5 个真实按钮：
+//   x=0   AWETabbarGeneralButton(小b)  label=消息 (内层 TextView=聊天) → 保留
+//   x=86  AWETabbarGeneralButton       label=朋友                        → 隐藏
+//   x=172 AWETabBarGeneralPlusButton(大B) label=拍摄(相机)               → 隐藏
+//   x=258 AWETabbarGeneralButton       label=通讯录                      → 隐藏
+//   x=344 AWETabbarGeneralButton       label=我                          → 隐藏
+//   顶部 AWENavigationBar 下：AWEButton label=更多面板(左)/搜索(右) → 保留（老板说有用）；
+//   中间 UIView(50,0 330x44) 闪电图标（点开发时刻）→ 隐藏
 //
-// 【v0.3 闪退教训】ctor 里绝不做 NSClassFromString/class_copyMethodList，
-//   否则强制 realize 未就绪的类 → 启动崩。本版 ctor 只挂延迟任务，
-//   Tab 隐藏的 swizzle 也在 2s 延迟回调里安装（App 已启动、类已 realize）。
+// 【下拉方法 v0.6 抓到】AWERefreshHeader(14方法) 关键：
+//   scrollViewPanStateDidChange: / setState: / setPullingPercent: / scrollViewContentOffsetDidChange:
+//   "松手进入抖音时刻" = setState: 进入 Refreshing。宿主 pan 在正常列表上共用，本版只报告不拦。
 //
-// 【下拉切相机】v0.4 深度 7 没抓到（聊天页被截断）。本版深度 14，
-//   且手势识别器不受深度限制 —— 全树扫描，找到后再精准拦截（本版不拦，只抓）。
+// 【v0.3 闪退教训】ctor 里绝不做 NSClassFromString/class_copyMethodList 全类扫描。
+//   本版用 UIApplicationDidFinishLaunchingNotification 安装（App 启动完成、类已 realize），
+//   比 2s 延迟早得多——消除"先显示完整按钮零点几秒后才隐藏"。
 // 日志落点：多闪自己的沙盒 Documents。
 // ============================================================
 
@@ -52,9 +54,26 @@ static void DSTLog(NSString *fmt, ...) {
     }
 }
 
-// ---------------- Tab 隐藏 ----------------
+// ---------------- Tab 隐藏 + 聊天文字透明 ----------------
 static IMP gOrigTabBarLayout = NULL;
 static BOOL dyyyTabHiddenInstalled = NO;
+
+// 把聊天按钮里的"聊天"文字变透明（AWETabbarTextView > UILabel）
+static void DSTMakeChatTextClear(UIView *chatButton) {
+    if (!chatButton) return;
+    for (UIView *sub in chatButton.subviews) {
+        // 直接子视图里的 UILabel
+        if ([sub isKindOfClass:[UILabel class]]) {
+            ((UILabel *)sub).textColor = [UIColor clearColor];
+        }
+        // AWETabbarTextView 里的 UILabel
+        for (UIView *sub2 in sub.subviews) {
+            if ([sub2 isKindOfClass:[UILabel class]]) {
+                ((UILabel *)sub2).textColor = [UIColor clearColor];
+            }
+        }
+    }
+}
 
 static void DSTApplyTabHide(UIView *tabBar) {
     if (!tabBar) return;
@@ -70,7 +89,11 @@ static void DSTApplyTabHide(UIView *tabBar) {
         BOOL keep = [label isEqualToString:@"消息"] || [label isEqualToString:@"聊天"];
         v.hidden = !keep;
         v.userInteractionEnabled = keep;
-        if (keep) chatButton = v;
+        if (keep) {
+            chatButton = v;
+            // 【v0.7】聊天两字透明
+            DSTMakeChatTextClear(v);
+        }
     }
     // 把保留的聊天按钮居中（原生 5 等分，隐藏 4 个后会留在最左）
     if (chatButton) {
@@ -83,10 +106,42 @@ static void DSTApplyTabHide(UIView *tabBar) {
     }
 }
 
-// 前向声明（安装时补跑隐藏用）
+// ---------------- 顶部闪电图标隐藏 ----------------
+// 老板澄清：左"更多面板"(添加) 和 右"搜索" 保留，只隐藏中间闪电图标（点开发时刻）。
+// 日志实证：AWENavigationBar > UIView frame=(0,59 430x44) > UIView frame=(50,0 330x44) 闪电容器。
+// 收紧条件避免误伤聊天详情页的标题 view：x≈50、宽≈330、高≈44、y≈0、纯 UIView。
+static void DSTHideNavIconsInView(UIView *view, int depth) {
+    if (!view) return;
+    NSString *cls = NSStringFromClass([view class]);
+    CGRect f = view.frame;
+    BOOL isLightning = [cls isEqualToString:@"UIView"] &&
+        f.origin.x >= 40 && f.origin.x <= 65 &&
+        f.origin.y >= -2 && f.origin.y <= 3 &&
+        f.size.width >= 280 && f.size.width <= 360 &&
+        f.size.height >= 35 && f.size.height <= 55;
+    if (isLightning) {
+        view.hidden = YES;
+        view.userInteractionEnabled = NO;
+    }
+    if (depth < 8) {
+        for (UIView *sub in view.subviews) DSTHideNavIconsInView(sub, depth + 1);
+    }
+}
+
+static void DSTApplyNavHideInView(UIView *view) {
+    if (!view) return;
+    Class navCls = NSClassFromString(@"AWENavigationBar");
+    if (navCls && [view isKindOfClass:navCls]) {
+        DSTHideNavIconsInView(view, 0);
+        return;
+    }
+    for (UIView *sub in view.subviews) DSTApplyNavHideInView(sub);
+}
+
+// 前向声明
 static void DSTApplyTabHideAllInView(UIView *view);
 
-// 替换后的 layoutSubviews：先跑原生布局，再隐藏 + 居中
+// 替换后的 layoutSubviews：先跑原生布局，再隐藏 + 居中 + 文字透明 + 顶部图标
 static void DSTTabBarLayoutHook(id self, SEL _cmd) {
     if (gOrigTabBarLayout) {
         ((void (*)(id, SEL))gOrigTabBarLayout)(self, _cmd);
@@ -94,37 +149,42 @@ static void DSTTabBarLayoutHook(id self, SEL _cmd) {
     DSTApplyTabHide((UIView *)self);
 }
 
-static void DSTInstallTabHide(void) {
-    if (dyyyTabHiddenInstalled) return;
-    Class cls = NSClassFromString(@"AWETabBar");
-    if (!cls) {
-        DSTLog(@"[tabhide] AWETabBar 类不存在，本轮跳过");
-        return;
-    }
-    Method m = class_getInstanceMethod(cls, @selector(layoutSubviews));
-    if (!m) {
-        DSTLog(@"[tabhide] AWETabBar 无 layoutSubviews，跳过");
-        return;
-    }
-    gOrigTabBarLayout = method_getImplementation(m);
-    method_setImplementation(m, (IMP)DSTTabBarLayoutHook);
-    dyyyTabHiddenInstalled = YES;
-    DSTLog(@"[tabhide] 已安装 AWETabBar.layoutSubviews hook，只留聊天");
-
-    // 【修】安装时 tabBar 早已布局完，layoutSubviews 不会再触发 ⇒ 开头不隐藏。
-    //   主动遍历 window 找到现存 AWETabBar，立即补跑一次隐藏。
+static void DSTApplyAllHidesToWindows(void) {
     UIApplication *app = [UIApplication sharedApplication];
     for (UIView *w in app.windows) {
         DSTApplyTabHideAllInView(w);
     }
 }
 
-// 递归找 AWETabBar 实例并应用隐藏（安装时补跑用）
+static void DSTInstallTabHide(void) {
+    if (!dyyyTabHiddenInstalled) {
+        Class cls = NSClassFromString(@"AWETabBar");
+        if (!cls) {
+            DSTLog(@"[tabhide] AWETabBar 类不存在，本轮跳过");
+            return;
+        }
+        Method m = class_getInstanceMethod(cls, @selector(layoutSubviews));
+        if (!m) {
+            DSTLog(@"[tabhide] AWETabBar 无 layoutSubviews，跳过");
+            return;
+        }
+        gOrigTabBarLayout = method_getImplementation(m);
+        method_setImplementation(m, (IMP)DSTTabBarLayoutHook);
+        dyyyTabHiddenInstalled = YES;
+        DSTLog(@"[tabhide] 已安装 AWETabBar.layoutSubviews hook（启动完成通知，早于首次布局）");
+    }
+    // 每次都补跑：tabBar 可能已布局完、导航栏/闪电可能晚出现
+    DSTApplyAllHidesToWindows();
+}
+
+// 递归找 AWETabBar / AWENavigationBar 实例并应用
 static void DSTApplyTabHideAllInView(UIView *view) {
     if (!view) return;
-    if ([view isKindOfClass:NSClassFromString(@"AWETabBar")]) {
+    Class tabCls = NSClassFromString(@"AWETabBar");
+    if (tabCls && [view isKindOfClass:tabCls]) {
         DSTApplyTabHide(view);
     }
+    DSTApplyNavHideInView(view);
     for (UIView *sub in view.subviews) {
         DSTApplyTabHideAllInView(sub);
     }
@@ -151,7 +211,7 @@ static void DSTDumpClassMethods(Class cls) {
     }
 }
 
-// dump view：子视图受 maxDepth 限制，但【手势识别器不受深度限制】，全树扫描
+// dump view：子视图受 maxDepth 限制，但手势识别器不受深度限制
 static void DSTDumpView(UIView *view, int depth, int maxDepth) {
     if (!view) return;
     NSString *indent = [@"" stringByPaddingToLength:MIN(depth, 16) * 2 withString:@" " startingAtIndex:0];
@@ -162,14 +222,12 @@ static void DSTDumpView(UIView *view, int depth, int maxDepth) {
                f.size.width, f.size.height, view.hidden, (long)view.tag,
                view.accessibilityLabel ?: @"(nil)");
     }
-    // 手势：不管多深都打（下拉切相机的 pan 可能在深层自定义 view 上）
     for (UIGestureRecognizer *g in view.gestureRecognizers) {
         NSString *state = @"other";
         if ([g isKindOfClass:[UIPanGestureRecognizer class]]) state = @"pan";
         else if ([g isKindOfClass:[UIPinchGestureRecognizer class]]) state = @"pinch";
         else if ([g isKindOfClass:[UITapGestureRecognizer class]]) state = @"tap";
         else if ([g isKindOfClass:[UILongPressGestureRecognizer class]]) state = @"long";
-        // target 是私有属性，用 KVC 读（读不到就 nil，不影响）
         id gTarget = nil;
         @try { gTarget = [g valueForKey:@"target"]; } @catch (NSException *e) { gTarget = nil; }
         DSTLog(@"%@  ★手势 d=%d %@ %@ enabled=%d target=%@", indent, depth, state,
@@ -187,14 +245,14 @@ static BOOL dyyyDumpedClasses = NO;
 
 static void DSTRunProbe(NSString *phase) {
     @autoreleasepool {
-        DSTLog(@"===== DuoShanTab v0.5 [%@] pid=%d =====", phase, getpid());
+        DSTLog(@"===== DuoShanTab v0.7 [%@] pid=%d =====", phase, getpid());
         if ([phase isEqualToString:@"首次"]) {
             DSTLog(@"bundle=%@ version=%@", [[NSBundle mainBundle] bundleIdentifier],
                    [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"]);
             DSTLog(@"LOGPATH=%@", DSTLogPath());
         }
 
-        // 安装 Tab 隐藏（App 已启动完成后）
+        // 补装 Tab 隐藏（通知安装失败时的兜底）
         DSTInstallTabHide();
 
         if (!dyyyDumpedClasses) {
@@ -212,7 +270,6 @@ static void DSTRunProbe(NSString *phase) {
             }
         }
 
-        // 只 dump 主 window（AWEMaskWindow），跳过键盘/主题观察 window 减少噪音
         UIApplication *app = [UIApplication sharedApplication];
         DSTLog(@"--- windows 共 %lu, keyWindow=%@ ---",
                (unsigned long)[app.windows count], NSStringFromClass([[app keyWindow] class]));
@@ -227,7 +284,13 @@ static void DSTRunProbe(NSString *phase) {
 
 %ctor {
     @autoreleasepool {
-        // ctor 零类操作 —— 只挂延迟任务
+        // 【v0.7】用启动完成通知尽早安装（早于 tabBar 首次布局，消除"先完整后隐藏"）。
+        // ctor 里只注册系统通知观察者（纯 Foundation，零 App 类操作，不会闪退）。
+        [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidFinishLaunchingNotification
+            object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) {
+                DSTInstallTabHide();
+            }];
+        // 兜底：2s/8s/20s 探针 dump（顺带补装，防通知安装失败）
         NSArray *delays = @[ @2.0, @8.0, @20.0 ];
         NSArray *phases = @[ @"首次", @"二次", @"三次" ];
         for (NSUInteger i = 0; i < delays.count; i++) {
