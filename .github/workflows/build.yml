@@ -1,0 +1,52 @@
+name: Build DuoShanTab
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-15-intel
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Theos (Roothide)
+        run: |
+          git clone --recurse-submodules https://github.com/roothide/theos.git ${{ runner.temp }}/theos
+          find ${{ runner.temp }}/theos/bin -name "*.pl" -exec sed -i '' '1s|#!/usr/bin/perl|#!/usr/bin/env perl|' {} \;
+          echo "THEOS=${{ runner.temp }}/theos" >> $GITHUB_ENV
+          echo "THEOS_PACKAGE_SCHEME=roothide" >> $GITHUB_ENV
+
+      - name: Install dependencies
+        run: |
+          export HOMEBREW_NO_REQUIRE_TAP_TRUST=1
+          brew install dpkg ldid
+
+      - name: Install SDK
+        run: |
+          cd ${{ runner.temp }}/theos/sdks
+          curl -sLO https://github.com/theos/sdks/archive/refs/heads/master.zip
+          unzip -q master.zip
+          mv sdks-master/iPhoneOS16.5.sdk .
+          rm -rf sdks-master master.zip
+
+      - name: Build
+        run: make package
+
+      - name: Verify dylib
+        run: |
+          DYLIB=$(find .theos -name 'DuoShanTab.dylib' -type f -not -path '*.dSYM*' | head -1)
+          if [ -z "$DYLIB" ] || [ ! -f "$DYLIB" ]; then
+            echo "::error::DuoShanTab.dylib not found"
+            exit 1
+          fi
+          echo "== $DYLIB =="
+          ls -l "$DYLIB"
+          otool -L "$DYLIB"
+
+      - name: Upload deb
+        uses: actions/upload-artifact@v4
+        with:
+          name: DuoShanTab-roothide
+          path: packages/*.deb
