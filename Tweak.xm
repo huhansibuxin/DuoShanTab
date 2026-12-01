@@ -1,6 +1,9 @@
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 
+// 设为 0 即编译成完全不写日志的干净版（DSTLog 变成空操作，零文件 IO）。
+#define DST_LOG_ENABLED 1
+
 // ============================================================
 // DuoShanTab —— 多闪 (my.maya.iphone) 精简稳定版
 //
@@ -39,6 +42,7 @@ static NSString *DSTLogPath(void) {
 }
 
 static void DSTLog(NSString *fmt, ...) {
+#if DST_LOG_ENABLED
     va_list args;
     va_start(args, fmt);
     NSString *line = [[NSString alloc] initWithFormat:fmt arguments:args];
@@ -51,6 +55,9 @@ static void DSTLog(NSString *fmt, ...) {
         [fh writeData:[stamped dataUsingEncoding:NSUTF8StringEncoding]];
         [fh closeFile];
     }
+#else
+    (void)fmt;
+#endif
 }
 
 #pragma mark - 下拉进相机拦截：Began 瞬间掐断 moment pan
@@ -106,8 +113,13 @@ static void DSTMakeChatTextClear(UIView *chatButton) {
 
 static void DSTApplyTabHide(UIView *tabBar) {
     if (!tabBar) return;
-    Class generalBtn = NSClassFromString(@"AWETabbarGeneralButton");   // 小 b
-    Class plusBtn = NSClassFromString(@"AWETabBarGeneralPlusButton");  // 大 B
+    // 类只查一次（layoutSubviews 高频调用，NSClassFromString 有哈希查表开销）
+    static Class generalBtn = Nil, plusBtn = Nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        generalBtn = NSClassFromString(@"AWETabbarGeneralButton");   // 小 b
+        plusBtn = NSClassFromString(@"AWETabBarGeneralPlusButton");  // 大 B
+    });
     UIView *chatButton = nil;
     for (UIView *v in tabBar.subviews) {
         BOOL isTabButton = NO;
@@ -148,12 +160,12 @@ static IMP gOrigNavLayout = NULL;
 static void DSTHideNavIconsInView(UIView *view, int depth) {
     if (!view) return;
     CGRect f = view.frame;
-    BOOL isLightning = [NSStringFromClass([view class]) isEqualToString:@"UIView"] &&
-        f.origin.x >= 40 && f.origin.x <= 65 &&
+    // 先做零开销的数值范围判断，命中后才做类字符串比较（少一次 NSString 分配/视图）
+    BOOL frameMatch = f.origin.x >= 40 && f.origin.x <= 65 &&
         f.origin.y >= -2 && f.origin.y <= 3 &&
         f.size.width >= 280 && f.size.width <= 360 &&
         f.size.height >= 35 && f.size.height <= 55;
-    if (isLightning) {
+    if (frameMatch && [NSStringFromClass([view class]) isEqualToString:@"UIView"]) {
         view.hidden = YES;
         view.userInteractionEnabled = NO;
     }
