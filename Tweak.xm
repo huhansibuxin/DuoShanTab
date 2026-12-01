@@ -114,11 +114,13 @@ static void DSTDumpView(UIView *view, int depth, int maxDepth) {
 - (void)viewDidAppear:(BOOL)animated {
     %orig(animated);
     DSTLog(@"===== AWETabBarController viewDidAppear =====");
-    DSTLog(@"self=%@ view=%@", NSStringFromClass([self class]), NSStringFromClass([self.view class]));
-    DSTDumpClassMethods([self class]);
+    UIViewController *vc = (UIViewController *)self;
+    DSTLog(@"self=%@ view=%@", NSStringFromClass(object_getClass(self)), NSStringFromClass([vc.view class]));
+    DSTDumpClassMethods(object_getClass(self));
     DSTLog(@"--- self.view 子树 ---");
-    DSTDumpView(self.view, 0, 4);
-    if ([self respondsToSelector:NSSelectorFromString(@"tabBar")]) {
+    DSTDumpView(vc.view, 0, 4);
+    BOOL hasTabBar = ((BOOL (*)(id, SEL, SEL))objc_msgSend)(self, @selector(respondsToSelector:), NSSelectorFromString(@"tabBar"));
+    if (hasTabBar) {
         id tabBar = ((id (*)(id, SEL))objc_msgSend)(self, NSSelectorFromString(@"tabBar"));
         DSTLog(@"--- tabBar 对象: %@ 类=%@ ---", tabBar, tabBar ? NSStringFromClass([tabBar class]) : @"(nil)");
         if ([tabBar isKindOfClass:[UIView class]]) {
@@ -135,10 +137,11 @@ static void DSTDumpView(UIView *view, int depth, int maxDepth) {
 - (void)viewDidAppear:(BOOL)animated {
     %orig(animated);
     DSTLog(@"===== AWEIMMessageTabRootViewController viewDidAppear（下拉切相机探针）=====");
-    DSTLog(@"self=%@", NSStringFromClass([self class]));
-    DSTDumpClassMethods([self class]);
+    UIViewController *vc = (UIViewController *)self;
+    DSTLog(@"self=%@", NSStringFromClass(object_getClass(self)));
+    DSTDumpClassMethods(object_getClass(self));
     DSTLog(@"--- 聊天页 self.view 子树（含手势）---");
-    DSTDumpView(self.view, 0, 4);
+    DSTDumpView(vc.view, 0, 4);
 }
 
 %end
