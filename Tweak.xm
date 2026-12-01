@@ -2,19 +2,19 @@
 #import <objc/runtime.h>
 
 // ============================================================
-// DuoShanTab v0.12 —— 只留聊天 Tab + 聊天文字透明 + 闪电即时隐藏 + 下拉切相机精准拦截
+// DuoShanTab v0.13 —— 只留聊天 Tab + 聊天文字透明 + 闪电即时隐藏 + 下拉切相机精准拦截
 //
-// 【v0.11 命中日志 —— "时好时坏"根因】
-//   winpulldisable 只在 14:40:24 启动命中 1 次; 14:40:51/56、14:41:39/41/42
-//   五次进出聊天页, chatpulldisable 每次命中, 但 winpulldisable 再没命中。
-//   ⇒ 全局 pan 随页面重建复活成 enabled=1, 而禁用只挂在启动 + 2/8/20s 探针上,
-//     14:40:43 之后没有补跑 ⇒ 复活后下拉就进相机; 未复活时下拉不进。
+// 【v0.12 命中日志 —— 推翻 v0.11 推断】
+//   winpulldisable 全程只命中 1 次(14:48:04), 三次探针里 AWEMaskWindow pan 一直 enabled=0
+//   ⇒ "能下滑"状态差异不在全局 pan。定时探针 14:48:23 结束, 老板进出聊天是 25/40s,
+//     那一刻没有 dump ⇒ 之前推断都缺"下拉瞬间"的直接证据。
 //
-// 【v0.12 改法】
-//   ① DSTDisableWindowGlobalPullPan() 挂进 TabBar/Nav/首页列表 layout 与聊天页 didMoveToWindow,
-//      高频事件驱动补禁（不是轮询），pan 一复活立刻再禁。
-//   ② 每次补禁打印累计次数, 便于确认是否真的复活过。
-//   ③ 保留 v0.11: 跳过 *Transition* 保左滑返回 / 占位视图强制隐藏 / 闪电即时隐藏。
+// 【v0.13 改法】
+//   ① pan 触发探针: hook UIGestureRecognizer.setState:, Began 时打印手势类/host/targets,
+//      排除滚动与转场 pan, 限流 40 条 —— 抓老板下拉那一刻真正响应的手势。
+//   ② AFDCloseFriendsPlaceHolderView(抖音时刻占位, y=-264) 高频补藏, 挂进各 layout hook,
+//      修"退出聊天回首页后突然能下滑进相机"。
+//   ③ 保留 v0.11/v0.12 全部拦截。
 //
 // 【v0.3 闪退教训】ctor 里绝不做 NSClassFromString/class_copyMethodList 全类扫描。
 //   本版用 UIApplicationDidFinishLaunchingNotification 安装（App 启动完成、类已 realize）。
@@ -54,6 +54,10 @@ static void DSTLog(NSString *fmt, ...) {
 
 // 【v0.12】前向声明：全局下拉 pan 会随页面重建复活，必须挂进各高频 hook 补禁
 static void DSTDisableWindowGlobalPullPan(void);
+// 【v0.13】前向声明：抖音时刻占位视图高频补藏（进出聊天页后重建会复活）
+static void DSTForceHideAllPlaceholders(void);
+// 【v0.13】前向声明：pan 触发探针（抓下拉瞬间真正响应的手势）
+static void DSTInstallPanProbe(void);
 
 // ---------------- Tab 隐藏 + 聊天文字透明 ----------------
 static IMP gOrigTabBarLayout = NULL;
@@ -108,6 +112,7 @@ static void DSTTabBarLayoutHook(id self, SEL _cmd) {
     }
     DSTApplyTabHide((UIView *)self);
     DSTDisableWindowGlobalPullPan();  // v0.12: 页面重建后全局 pan 复活时立即补禁
+    DSTForceHideAllPlaceholders();    // v0.13: 抖音时刻占位重建复活时立即补藏
 }
 
 // ---------------- 顶部闪电图标隐藏（布局级，和聊天同类） ----------------
@@ -140,6 +145,7 @@ static void DSTNavLayoutHook(id self, SEL _cmd) {
     }
     DSTHideNavIconsInView((UIView *)self, 0);
     DSTDisableWindowGlobalPullPan();  // v0.12: 进出聊天页导航栏重建时补禁全局 pan
+    DSTForceHideAllPlaceholders();    // v0.13: 退出聊天回首页时占位视图可能复活
 }
 
 static void DSTApplyNavHideInView(UIView *view) {
@@ -150,6 +156,31 @@ static void DSTApplyNavHideInView(UIView *view) {
         return;
     }
     for (UIView *sub in view.subviews) DSTApplyNavHideInView(sub);
+}
+
+// 【v0.13】抖音时刻占位视图：下拉时从 y=-264 滑下来露出相机。
+// 日志实证它只在启动+3次探针被藏过；进出聊天页后页面重建无人补藏 → 相机复活。
+static int gPlaceholderHideCount = 0;
+static void DSTForceHidePlaceholderInView(UIView *view, int depth) {
+    if (!view) return;
+    if ([NSStringFromClass([view class]) isEqualToString:@"AFDCloseFriendsPlaceHolderView"]) {
+        if (!view.hidden) {
+            view.hidden = YES;
+            view.userInteractionEnabled = NO;
+            gPlaceholderHideCount++;
+            DSTLog(@"[placeholder] 第 %d 次补藏抖音时刻占位视图", gPlaceholderHideCount);
+        }
+    }
+    if (depth < 12) {
+        for (UIView *sub in view.subviews) DSTForceHidePlaceholderInView(sub, depth + 1);
+    }
+}
+
+static void DSTForceHideAllPlaceholders(void) {
+    UIApplication *app = [UIApplication sharedApplication];
+    for (UIView *w in app.windows) {
+        DSTForceHidePlaceholderInView(w, 0);
+    }
 }
 
 // ---------------- 下拉切相机拦截（v0.9 精准版） ----------------
@@ -179,6 +210,7 @@ static void DSTIMCvLayoutHook(id self, SEL _cmd) {
     }
     DSTDisablePullPanOnContainer((UIView *)self);
     DSTDisableWindowGlobalPullPan();  // v0.12: 首页列表重建时补禁全局 pan
+    DSTForceHideAllPlaceholders();    // v0.13: 首页列表重建时补藏占位
 }
 
 // 前向声明（target/action dump 在探针段定义）
@@ -215,6 +247,7 @@ static void DSTIMTableViewDidMoveHook(id self, SEL _cmd) {
     }
     DSTDisableChatPagePullPan((UIView *)self);
     DSTDisableWindowGlobalPullPan();  // v0.12: 进出聊天页时补禁全局 pan（日志证明此时会复活）
+    DSTForceHideAllPlaceholders();    // v0.13: 退出聊天回首页时补藏占位
 }
 
 // ---------------- AWERefreshHeader 三重拦截（保留 v0.8，覆盖聊天详情页下拉） ----------------
@@ -357,6 +390,7 @@ static void DSTInstallTabHide(void) {
     }
     // 聊天详情页下拉头拦截（首页走容器 pan 拦截，两套并行）
     DSTInstallRefreshBlock();
+    DSTInstallPanProbe();  // v0.13: 抓下拉瞬间响应的手势
     DSTApplyAllHidesToWindows();
 }
 
@@ -426,6 +460,47 @@ static NSString *DSTDescribeGestureTargets(UIGestureRecognizer *g) {
     return out.count ? [out componentsJoinedByString:@"|"] : @"(空)";
 }
 
+// ---------------- v0.13 pan 触发探针（抓下拉瞬间真正响应的手势） ----------------
+// hook UIGestureRecognizer.setState:, 只在 state==Began(1) 记录 pan:
+//   - 排除 UIScrollView 自身滚动 pan（噪音极大）
+//   - 排除系统转场 pan（_UI 前缀 / AWETransition，避免刷屏）
+//   - 总量限流 40 条, 只打印一次, 不影响手势行为
+static IMP gOrigGestureSetState = NULL;
+static int gPanFireLogCount = 0;
+static BOOL gPanProbeInstalled = NO;
+
+static void DSTGestureSetStateHook(id self, SEL _cmd, NSInteger state) {
+    if (gOrigGestureSetState) {
+        ((void (*)(id, SEL, NSInteger))gOrigGestureSetState)(self, _cmd, state);
+    }
+    if (state != 1 || gPanFireLogCount >= 40) return;  // 1 = UIGestureRecognizerStateBegan
+    UIGestureRecognizer *g = (UIGestureRecognizer *)self;
+    if (![g isKindOfClass:[UIPanGestureRecognizer class]]) return;
+    NSString *cls = NSStringFromClass([g class]);
+    // 滚动/转场 pan 噪音, 跳过
+    if ([cls hasPrefix:@"_UI"] || [cls rangeOfString:@"Transition"].location != NSNotFound) return;
+    UIView *host = g.view;
+    if (host && [host isKindOfClass:[UIScrollView class]]) return;
+    gPanFireLogCount++;
+    DSTLog(@"[panfire] #%d cls=%@ host=%@ targets=[%@]",
+           gPanFireLogCount, cls, host ? NSStringFromClass([host class]) : @"nil",
+           DSTDescribeGestureTargets(g));
+}
+
+static void DSTInstallPanProbe(void) {
+    if (gPanProbeInstalled) return;
+    Class gCls = [UIGestureRecognizer class];
+    Method sm = class_getInstanceMethod(gCls, NSSelectorFromString(@"setState:"));
+    if (sm) {
+        gOrigGestureSetState = method_getImplementation(sm);
+        method_setImplementation(sm, (IMP)DSTGestureSetStateHook);
+        gPanProbeInstalled = YES;
+        DSTLog(@"[panprobe] 已装 UIGestureRecognizer.setState: 探针（限流 40 条）");
+    } else {
+        DSTLog(@"[panprobe] setState: 方法不存在, 跳过");
+    }
+}
+
 // dump view：子视图受 maxDepth 限制，但手势识别器不受深度限制
 static void DSTDumpView(UIView *view, int depth, int maxDepth) {
     if (!view) return;
@@ -462,7 +537,7 @@ static BOOL dyyyDumpedClasses = NO;
 
 static void DSTRunProbe(NSString *phase) {
     @autoreleasepool {
-        DSTLog(@"===== DuoShanTab v0.12 [%@] pid=%d =====", phase, getpid());
+        DSTLog(@"===== DuoShanTab v0.13 [%@] pid=%d =====", phase, getpid());
         if ([phase isEqualToString:@"首次"]) {
             DSTLog(@"bundle=%@ version=%@", [[NSBundle mainBundle] bundleIdentifier],
                    [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"]);
