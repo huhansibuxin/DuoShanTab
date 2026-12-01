@@ -115,7 +115,7 @@ static void DSTInstallTabHide(void) {
     //   主动遍历 window 找到现存 AWETabBar，立即补跑一次隐藏。
     UIApplication *app = [UIApplication sharedApplication];
     for (UIView *w in app.windows) {
-        [DSTApplyTabHideAllInView:w];
+        DSTApplyTabHideAllInView(w);
     }
 }
 
