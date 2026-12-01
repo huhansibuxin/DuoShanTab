@@ -2,24 +2,21 @@
 #import <objc/runtime.h>
 
 // ============================================================
-// DuoShanTab v0.7 —— 只留聊天 Tab + 聊天文字透明 + 顶部闪电图标隐藏 + 探针
+// DuoShanTab v0.9 —— 只留聊天 Tab + 聊天文字透明 + 闪电布局级隐藏 + 下拉切相机精准拦截
 //
-// 【日志实证 v0.6】AWETabBar(0,849 430x83) 下 5 个真实按钮：
-//   x=0   AWETabbarGeneralButton(小b)  label=消息 (内层 TextView=聊天) → 保留
-//   x=86  AWETabbarGeneralButton       label=朋友                        → 隐藏
-//   x=172 AWETabBarGeneralPlusButton(大B) label=拍摄(相机)               → 隐藏
-//   x=258 AWETabbarGeneralButton       label=通讯录                      → 隐藏
-//   x=344 AWETabbarGeneralButton       label=我                          → 隐藏
-//   顶部 AWENavigationBar 下：AWEButton label=更多面板(左)/搜索(右) → 保留（老板说有用）；
-//   中间 UIView(50,0 330x44) 闪电图标（点开发时刻）→ 隐藏
+// 【v0.8 失败实证】三重 swizzle AWERefreshHeader 装上 3/3, 但下拉仍进相机。
+//   根因: 三次日志视图树里 AWERefreshHeader 出现 0 次 —— 它是【朋友 Feed 页】的下拉头,
+//   首页消息 tab 用的是 AWEIMTabSkeletonCollectionView。拦错组件, 全部打空。
+//   真正的下拉切相机宿主: d=10 全屏 UIView 上的 UIPanGestureRecognizer(enabled=1),
+//   位于 AWEIMTabSkeletonCollectionView 的 superview.superview 上。
 //
-// 【下拉方法 v0.6 抓到】AWERefreshHeader(14方法) 关键：
-//   scrollViewPanStateDidChange: / setState: / setPullingPercent: / scrollViewContentOffsetDidChange:
-//   "松手进入抖音时刻" = setState: 进入 Refreshing。宿主 pan 在正常列表上共用，本版只报告不拦。
+// 【v0.9 改法】
+//   ① 闪电: hook AWENavigationBar.layoutSubviews, 每次布局立即隐藏 —— 和聊天文字透明同类。
+//   ② 下拉: hook AWEIMTabSkeletonCollectionView.layoutSubviews, 禁用容器(d=10)上的 pan。
+//   ③ 探针加 _targets dump (gesture 内部 target/action), 兜底定位是否还有别的触发源。
 //
 // 【v0.3 闪退教训】ctor 里绝不做 NSClassFromString/class_copyMethodList 全类扫描。
-//   本版用 UIApplicationDidFinishLaunchingNotification 安装（App 启动完成、类已 realize），
-//   比 2s 延迟早得多——消除"先显示完整按钮零点几秒后才隐藏"。
+//   本版用 UIApplicationDidFinishLaunchingNotification 安装（App 启动完成、类已 realize）。
 // 日志落点：多闪自己的沙盒 Documents。
 // ============================================================
 
@@ -58,15 +55,12 @@ static void DSTLog(NSString *fmt, ...) {
 static IMP gOrigTabBarLayout = NULL;
 static BOOL dyyyTabHiddenInstalled = NO;
 
-// 把聊天按钮里的"聊天"文字变透明（AWETabbarTextView > UILabel）
 static void DSTMakeChatTextClear(UIView *chatButton) {
     if (!chatButton) return;
     for (UIView *sub in chatButton.subviews) {
-        // 直接子视图里的 UILabel
         if ([sub isKindOfClass:[UILabel class]]) {
             ((UILabel *)sub).textColor = [UIColor clearColor];
         }
-        // AWETabbarTextView 里的 UILabel
         for (UIView *sub2 in sub.subviews) {
             if ([sub2 isKindOfClass:[UILabel class]]) {
                 ((UILabel *)sub2).textColor = [UIColor clearColor];
@@ -91,11 +85,9 @@ static void DSTApplyTabHide(UIView *tabBar) {
         v.userInteractionEnabled = keep;
         if (keep) {
             chatButton = v;
-            // 【v0.7】聊天两字透明
             DSTMakeChatTextClear(v);
         }
     }
-    // 把保留的聊天按钮居中（原生 5 等分，隐藏 4 个后会留在最左）
     if (chatButton) {
         CGRect f = chatButton.frame;
         CGFloat targetX = (tabBar.bounds.size.width - f.size.width) / 2.0;
@@ -106,10 +98,19 @@ static void DSTApplyTabHide(UIView *tabBar) {
     }
 }
 
-// ---------------- 顶部闪电图标隐藏 ----------------
-// 老板澄清：左"更多面板"(添加) 和 右"搜索" 保留，只隐藏中间闪电图标（点开发时刻）。
-// 日志实证：AWENavigationBar > UIView frame=(0,59 430x44) > UIView frame=(50,0 330x44) 闪电容器。
-// 收紧条件避免误伤聊天详情页的标题 view：x≈50、宽≈330、高≈44、y≈0、纯 UIView。
+static void DSTTabBarLayoutHook(id self, SEL _cmd) {
+    if (gOrigTabBarLayout) {
+        ((void (*)(id, SEL))gOrigTabBarLayout)(self, _cmd);
+    }
+    DSTApplyTabHide((UIView *)self);
+}
+
+// ---------------- 顶部闪电图标隐藏（布局级，和聊天同类） ----------------
+// 日志实证：AWENavigationBar > UIView(0,59 430x44) > UIView(50,0 330x44) 闪电容器。
+// v0.8 只在通知/探针补跑时隐藏 → 导航栏晚出现就慢一步。
+// v0.9: hook AWENavigationBar.layoutSubviews, 每次布局立即隐藏。
+static IMP gOrigNavLayout = NULL;
+
 static void DSTHideNavIconsInView(UIView *view, int depth) {
     if (!view) return;
     NSString *cls = NSStringFromClass([view class]);
@@ -128,6 +129,13 @@ static void DSTHideNavIconsInView(UIView *view, int depth) {
     }
 }
 
+static void DSTNavLayoutHook(id self, SEL _cmd) {
+    if (gOrigNavLayout) {
+        ((void (*)(id, SEL))gOrigNavLayout)(self, _cmd);
+    }
+    DSTHideNavIconsInView((UIView *)self, 0);
+}
+
 static void DSTApplyNavHideInView(UIView *view) {
     if (!view) return;
     Class navCls = NSClassFromString(@"AWENavigationBar");
@@ -138,97 +146,64 @@ static void DSTApplyNavHideInView(UIView *view) {
     for (UIView *sub in view.subviews) DSTApplyNavHideInView(sub);
 }
 
-// 前向声明
-static void DSTApplyTabHideAllInView(UIView *view);
-static void DSTInstallRefreshBlock(void);
+// ---------------- 下拉切相机拦截（v0.9 精准版） ----------------
+// 三次日志实证: AWEIMTabSkeletonCollectionView(会话列表) 的 superview.superview
+//   = d=10 全屏 UIView, 上面挂 UIPanGestureRecognizer(enabled=1) —— 下拉切相机宿主。
+//   AWERefreshHeader 在首页视图树里 0 次(那是朋友 Feed 页), v0.8 拦错组件。
+static IMP gOrigIMCvLayout = NULL;
+static int gPullPanDisabledCount = 0;
 
-// 替换后的 layoutSubviews：先跑原生布局，再隐藏 + 居中 + 文字透明 + 顶部图标
-static void DSTTabBarLayoutHook(id self, SEL _cmd) {
-    if (gOrigTabBarLayout) {
-        ((void (*)(id, SEL))gOrigTabBarLayout)(self, _cmd);
-    }
-    DSTApplyTabHide((UIView *)self);
-}
-
-static void DSTApplyAllHidesToWindows(void) {
-    UIApplication *app = [UIApplication sharedApplication];
-    for (UIView *w in app.windows) {
-        DSTApplyTabHideAllInView(w);
-    }
-}
-
-static void DSTInstallTabHide(void) {
-    if (!dyyyTabHiddenInstalled) {
-        Class cls = NSClassFromString(@"AWETabBar");
-        if (!cls) {
-            DSTLog(@"[tabhide] AWETabBar 类不存在，本轮跳过");
-            return;
+static void DSTDisablePullPanOnContainer(UIView *collectionView) {
+    UIView *container = collectionView.superview.superview;  // d=10
+    if (!container) return;
+    for (UIGestureRecognizer *g in container.gestureRecognizers) {
+        // 只禁自定义 pan（精确类 UIPanGestureRecognizer），不碰系统转场 pan / scroll pan 子类
+        if ([g class] == [UIPanGestureRecognizer class] && g.enabled) {
+            g.enabled = NO;
+            gPullPanDisabledCount++;
+            DSTLog(@"[pulldisable] 禁用容器下拉 pan (宿主=%@, 累计 %d)",
+                   NSStringFromClass([container class]), gPullPanDisabledCount);
         }
-        Method m = class_getInstanceMethod(cls, @selector(layoutSubviews));
-        if (!m) {
-            DSTLog(@"[tabhide] AWETabBar 无 layoutSubviews，跳过");
-            return;
-        }
-        gOrigTabBarLayout = method_getImplementation(m);
-        method_setImplementation(m, (IMP)DSTTabBarLayoutHook);
-        dyyyTabHiddenInstalled = YES;
-        DSTLog(@"[tabhide] 已安装 AWETabBar.layoutSubviews hook（启动完成通知，早于首次布局）");
-    }
-    // 下拉拦截一起装
-    DSTInstallRefreshBlock();
-    // 每次都补跑：tabBar 可能已布局完、导航栏/闪电可能晚出现
-    DSTApplyAllHidesToWindows();
-}
-
-// 递归找 AWETabBar / AWENavigationBar 实例并应用
-static void DSTApplyTabHideAllInView(UIView *view) {
-    if (!view) return;
-    Class tabCls = NSClassFromString(@"AWETabBar");
-    if (tabCls && [view isKindOfClass:tabCls]) {
-        DSTApplyTabHide(view);
-    }
-    DSTApplyNavHideInView(view);
-    for (UIView *sub in view.subviews) {
-        DSTApplyTabHideAllInView(sub);
     }
 }
 
-// ---------------- 下拉切相机拦截 ----------------
-// 日志实证 AWERefreshHeader(14方法) 关键：
-//   setState: / setPullingPercent: / scrollViewPanStateDidChange: / scrollViewContentOffsetDidChange:
-// "松手进入抖音时刻" = 松手时 scrollViewPanStateDidChange: → setState:Refreshing。
-// 老板指示直接拦住：三重拦截彻底掐断，下拉不触发相机。
+static void DSTIMCvLayoutHook(id self, SEL _cmd) {
+    if (gOrigIMCvLayout) {
+        ((void (*)(id, SEL))gOrigIMCvLayout)(self, _cmd);
+    }
+    DSTDisablePullPanOnContainer((UIView *)self);
+}
+
+// ---------------- AWERefreshHeader 三重拦截（保留 v0.8，覆盖聊天详情页下拉） ----------------
+// 首页消息 tab 用 d=10 容器 pan（上面已拦）；聊天详情页下拉用 AWERefreshHeader。
+// 两套一起拦，避免遗漏任何入口。
 static IMP gOrigSetPullingPercent = NULL;
 static IMP gOrigSetState = NULL;
 static IMP gOrigPanStateDidChange = NULL;
 static BOOL refreshBlockInstalled = NO;
 
-// 强制 pullingPercent=0：下拉头永远不拉伸、不显示"松手进入抖音时刻"文案
 static void DSTSetPullingPercentHook(id self, SEL _cmd, double percent) {
     if (gOrigSetPullingPercent) {
         ((void (*)(id, SEL, double))gOrigSetPullingPercent)(self, _cmd, 0.0);
     }
 }
 
-// 屏蔽 setState: —— 状态机永远不进 Refreshing（保险，双层）
 static void DSTSetStateHook(id self, SEL _cmd, NSInteger state) {
-    // 只允许 Idle(1)/Pulling(2) 透传，Refreshing(3)/WillRefresh(4)/NoMoreData(5) 一律拦
     NSInteger safe = (state <= 2) ? state : 1;
     if (gOrigSetState) {
         ((void (*)(id, SEL, NSInteger))gOrigSetState)(self, _cmd, safe);
     }
 }
 
-// 屏蔽松手回调 —— pan 状态变化时不做刷新判断
 static void DSTPanStateDidChangeHook(id self, SEL _cmd, id sender) {
-    // 直接吞掉，不调 orig
+    // 吞掉松手刷新判断
 }
 
 static void DSTInstallRefreshBlock(void) {
     if (refreshBlockInstalled) return;
     Class cls = NSClassFromString(@"AWERefreshHeader");
     if (!cls) {
-        DSTLog(@"[refreshblk] AWERefreshHeader 不存在，跳过");
+        DSTLog(@"[refreshblk] AWERefreshHeader 不存在，跳过（首页走容器 pan 拦截）");
         return;
     }
     SEL selPercent = NSSelectorFromString(@"setPullingPercent:");
@@ -255,9 +230,75 @@ static void DSTInstallRefreshBlock(void) {
     }
     if (hooked > 0) {
         refreshBlockInstalled = YES;
-        DSTLog(@"[refreshblk] 已装下拉拦截 %d/3 个方法（pullingPercent=0 + 屏蔽刷新态 + 屏蔽松手回调）", hooked);
-    } else {
-        DSTLog(@"[refreshblk] AWERefreshHeader 三个方法都没找到，跳过");
+        DSTLog(@"[refreshblk] 已装 AWERefreshHeader 拦截 %d/3（聊天详情页下拉）", hooked);
+    }
+}
+
+// 前向声明
+static void DSTApplyTabHideAllInView(UIView *view);
+
+static void DSTApplyAllHidesToWindows(void) {
+    UIApplication *app = [UIApplication sharedApplication];
+    for (UIView *w in app.windows) {
+        DSTApplyTabHideAllInView(w);
+    }
+}
+
+static void DSTInstallTabHide(void) {
+    if (!dyyyTabHiddenInstalled) {
+        // Tab 隐藏
+        Class cls = NSClassFromString(@"AWETabBar");
+        if (!cls) {
+            DSTLog(@"[tabhide] AWETabBar 类不存在，本轮跳过");
+            return;
+        }
+        Method m = class_getInstanceMethod(cls, @selector(layoutSubviews));
+        if (m) {
+            gOrigTabBarLayout = method_getImplementation(m);
+            method_setImplementation(m, (IMP)DSTTabBarLayoutHook);
+            DSTLog(@"[tabhide] 已安装 AWETabBar.layoutSubviews hook");
+        }
+        // 闪电布局级隐藏（和聊天同类）
+        Class navCls = NSClassFromString(@"AWENavigationBar");
+        if (navCls) {
+            Method nm = class_getInstanceMethod(navCls, @selector(layoutSubviews));
+            if (nm) {
+                gOrigNavLayout = method_getImplementation(nm);
+                method_setImplementation(nm, (IMP)DSTNavLayoutHook);
+                DSTLog(@"[navhide] 已安装 AWENavigationBar.layoutSubviews hook（闪电即时隐藏）");
+            }
+        }
+        // 下拉切相机拦截：hook 会话列表 layoutSubviews
+        Class imCvCls = NSClassFromString(@"AWEIMTabSkeletonCollectionView");
+        if (imCvCls) {
+            Method im = class_getInstanceMethod(imCvCls, @selector(layoutSubviews));
+            if (im) {
+                gOrigIMCvLayout = method_getImplementation(im);
+                method_setImplementation(im, (IMP)DSTIMCvLayoutHook);
+                DSTLog(@"[pulldisable] 已安装 AWEIMTabSkeletonCollectionView.layoutSubviews hook");
+            }
+        }
+        dyyyTabHiddenInstalled = YES;
+    }
+    // 聊天详情页下拉头拦截（首页走容器 pan 拦截，两套并行）
+    DSTInstallRefreshBlock();
+    DSTApplyAllHidesToWindows();
+}
+
+// 递归找 AWETabBar / AWENavigationBar / 会话列表实例并应用（兜底补跑）
+static void DSTApplyTabHideAllInView(UIView *view) {
+    if (!view) return;
+    Class tabCls = NSClassFromString(@"AWETabBar");
+    if (tabCls && [view isKindOfClass:tabCls]) {
+        DSTApplyTabHide(view);
+    }
+    Class imCvCls = NSClassFromString(@"AWEIMTabSkeletonCollectionView");
+    if (imCvCls && [view isKindOfClass:imCvCls]) {
+        DSTDisablePullPanOnContainer(view);  // 兜底：pan 晚挂也能禁
+    }
+    DSTApplyNavHideInView(view);
+    for (UIView *sub in view.subviews) {
+        DSTApplyTabHideAllInView(sub);
     }
 }
 
@@ -282,6 +323,28 @@ static void DSTDumpClassMethods(Class cls) {
     }
 }
 
+// 读 gesture 内部 _targets（target class + action selector），兜底定位触发源
+static NSString *DSTDescribeGestureTargets(UIGestureRecognizer *g) {
+    NSMutableArray *out = [NSMutableArray array];
+    @try {
+        NSArray *targets = [g valueForKey:@"_targets"];
+        for (id t in targets) {
+            id target = nil;
+            NSString *action = nil;
+            @try { target = [t valueForKey:@"_target"]; } @catch (NSException *e) {}
+            @try {
+                id a = [t valueForKey:@"_action"];
+                if (a) action = [a isKindOfClass:[NSString class]] ? a : NSStringFromSelector((SEL)a);
+            } @catch (NSException *e) {}
+            [out addObject:[NSString stringWithFormat:@"%@:%@",
+                target ? NSStringFromClass([target class]) : @"?", action ?: @"?"]];
+        }
+    } @catch (NSException *e) {
+        return @"(读不到)";
+    }
+    return out.count ? [out componentsJoinedByString:@"|"] : @"(空)";
+}
+
 // dump view：子视图受 maxDepth 限制，但手势识别器不受深度限制
 static void DSTDumpView(UIView *view, int depth, int maxDepth) {
     if (!view) return;
@@ -299,11 +362,13 @@ static void DSTDumpView(UIView *view, int depth, int maxDepth) {
         else if ([g isKindOfClass:[UIPinchGestureRecognizer class]]) state = @"pinch";
         else if ([g isKindOfClass:[UITapGestureRecognizer class]]) state = @"tap";
         else if ([g isKindOfClass:[UILongPressGestureRecognizer class]]) state = @"long";
-        id gTarget = nil;
-        @try { gTarget = [g valueForKey:@"target"]; } @catch (NSException *e) { gTarget = nil; }
-        DSTLog(@"%@  ★手势 d=%d %@ %@ enabled=%d target=%@", indent, depth, state,
-               NSStringFromClass([g class]), g.enabled,
-               gTarget ? NSStringFromClass([gTarget class]) : @"(nil)");
+        // 只对自定义 pan 打 target/action（系统 pan 噪音大）
+        NSString *tgts = @"";
+        if ([g class] == [UIPanGestureRecognizer class]) {
+            tgts = [NSString stringWithFormat:@" targets=[%@]", DSTDescribeGestureTargets(g)];
+        }
+        DSTLog(@"%@  ★手势 d=%d %@ %@ enabled=%d%@", indent, depth, state,
+               NSStringFromClass([g class]), g.enabled, tgts);
     }
     if (depth < maxDepth) {
         for (UIView *sub in view.subviews) {
@@ -316,14 +381,13 @@ static BOOL dyyyDumpedClasses = NO;
 
 static void DSTRunProbe(NSString *phase) {
     @autoreleasepool {
-        DSTLog(@"===== DuoShanTab v0.7 [%@] pid=%d =====", phase, getpid());
+        DSTLog(@"===== DuoShanTab v0.9 [%@] pid=%d =====", phase, getpid());
         if ([phase isEqualToString:@"首次"]) {
             DSTLog(@"bundle=%@ version=%@", [[NSBundle mainBundle] bundleIdentifier],
                    [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"]);
             DSTLog(@"LOGPATH=%@", DSTLogPath());
         }
 
-        // 补装 Tab 隐藏（通知安装失败时的兜底）
         DSTInstallTabHide();
 
         if (!dyyyDumpedClasses) {
@@ -332,7 +396,7 @@ static void DSTRunProbe(NSString *phase) {
                 @"AWETabBarController", @"AWETabBar", @"AWETabBarButton",
                 @"AWETabbarGeneralButton", @"AWETabBarGeneralPlusButton",
                 @"AWEDuoShanTabBarManager", @"AWEIMMessageTabRootViewController",
-                @"AWERefreshHeader", @"AWEIMMessageTableView"
+                @"AWERefreshHeader", @"AWEIMTabSkeletonCollectionView"
             ];
             for (NSString *name in classNames) {
                 Class cls = NSClassFromString(name);
@@ -355,7 +419,6 @@ static void DSTRunProbe(NSString *phase) {
 
 %ctor {
     @autoreleasepool {
-        // 【v0.7】用启动完成通知尽早安装（早于 tabBar 首次布局，消除"先完整后隐藏"）。
         // ctor 里只注册系统通知观察者（纯 Foundation，零 App 类操作，不会闪退）。
         [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidFinishLaunchingNotification
             object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) {
